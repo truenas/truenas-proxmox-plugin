@@ -702,6 +702,7 @@ sub plugindata {
             tn_prefer_ipv4 => 1,
             tn_snapshot_teardown_timeout_s => 1,
             tn_snapshot_volume_chains => 1,
+            tn_cleanup_orphan_vzdump_clones => 1,
             tn_sparse => 1,
             tn_status_capacity_ttl_s => 1,
             tn_use_by_path => 1,
@@ -728,6 +729,7 @@ sub plugindata {
             tn_reconcile               => 1,  # #147 default is correct
             tn_reconcile_grace_s       => 1,  # #147 default is correct
             tn_reconcile_hint_ttl_s    => 1,  # #147 default is correct
+            tn_sweep_orphan_min_age_s  => 1,  # #164 default is correct
             tn_nr_io_queues            => 1,  # auto-detected
             tn_nvme_ctrl_loss_tmo      => 1,  # NVMe kernel tuning
             tn_nvme_keep_alive_tmo     => 1,  # NVMe kernel tuning
@@ -1119,6 +1121,36 @@ sub properties {
         # pmxcfs replicates to every node), and on each activate/status
         # every node checks local sysfs against the hints (fast) and
         # against TrueNAS's current extent list (floor reconcile).
+        tn_cleanup_orphan_vzdump_clones => {
+            title => 'Sweep orphan vzdump clones',
+            description => "On status() polls, sweep orphan ephemeral vzdump clone " .
+                          "datasets (dataset name starts with 'vzdump-') that have no " .
+                          "surviving parent \@vzdump snapshot. These are what an " .
+                          "interrupted vzdump leaves behind when the node reboots or " .
+                          "loses quorum mid-backup (#164): a clone zvol plus its " .
+                          "iscsi.extent + iscsi.targetextent, with no owning backup " .
+                          "task to clean them up. Volume_snapshot already self-heals " .
+                          "the pair on the CT's next backup (#163), but a CT that " .
+                          "never runs another backup keeps leaking the mapping (zfs " .
+                          "destroy returns 'dataset is busy' until the extent is " .
+                          "removed). The sweep is rate-limited (one TN pass per " .
+                          "pvestatd window) and refuses to touch a clone whose parent " .
+                          "\@vzdump snapshot still exists or whose dataset is less " .
+                          "than tn_sweep_orphan_min_age_s old, so a live backup is " .
+                          "never collected. Default: 1 (enabled).",
+            type => 'boolean', optional => 1, default => 1,
+        },
+        tn_sweep_orphan_min_age_s => {
+            title => 'Orphan vzdump clone min age (s)',
+            description => "Minimum clone-dataset age, in seconds, before the orphan " .
+                          "vzdump-clone sweep is allowed to delete it. Guard against " .
+                          "racing a legitimate backup task on another cluster node " .
+                          "whose volume_snapshot_delete just removed the \@vzdump " .
+                          "snapshot but has not yet torn down the clone. Default: 900 " .
+                          "(15 minutes), well above the typical PVE backup cleanup " .
+                          "settle window.",
+            type => 'integer', optional => 1, default => 900, minimum => 60, maximum => 86400,
+        },
         tn_reconcile => {
             title => 'Cross-node reconcile',
             description => "Reconcile stale per-LUN SCSI devices and multipath maps across " .
@@ -1231,6 +1263,10 @@ sub options {
         tn_snapshot_teardown_timeout_s => { optional => 1 },
         tn_storage_lock_timeout => { optional => 1 },
         tn_use_cluster_lock => { optional => 1 },
+
+        # #164 orphan vzdump-clone sweep
+        tn_cleanup_orphan_vzdump_clones => { optional => 1 },
+        tn_sweep_orphan_min_age_s => { optional => 1 },
 
         # Device readiness
         tn_device_ready_retries => { optional => 1 },
@@ -4972,6 +5008,186 @@ sub _floor_reconcile_wwids {
         _teardown_stale_wwid($scfg, $w, $local->{$w});
         unlink($ostamp);
     }
+}
+
+# Rate-limit for the orphan-vzdump-clone sweep. pvestatd calls status()
+# every ~10 s, so a sweep that does 2-3 TN queries is wasteful on every
+# tick; cap at one sweep per minute per storeid.
+our $ORPHAN_SWEEP_MIN_S = 60;
+
+# #164: clean up orphan ephemeral vzdump-* clone datasets left behind by
+# an interrupted vzdump (node reboot, quorum loss, etc). An orphan is a
+# dataset whose name starts with the SNAPSHOT_CLONE_PREFIX ("vzdump-")
+# AND whose putative parent \@vzdump snapshot no longer exists. Parent
+# zname is parsed back out of the clone name and verified against the
+# deterministic hash _snapshot_clone_zname computes, so a non-plugin
+# vzdump-named dataset that happens to live under the storage root is
+# not touched.
+#
+# Safety: a clone is only reaped when
+#   - the parent \@<snapname> snapshot is absent on TN, AND
+#   - the clone dataset is older than tn_sweep_orphan_min_age_s
+#     (default 900 s) to avoid racing a live backup task on another
+#     cluster node whose teardown just unlinked the snapshot.
+# A TN query failure aborts the sweep (fail-closed).
+sub _sweep_orphan_vzdump_clones {
+    my ($storeid, $scfg) = @_;
+    return if !($scfg->{tn_cleanup_orphan_vzdump_clones} // 1);
+
+    my $safe = $storeid;
+    $safe =~ s/[^A-Za-z0-9._-]/_/g;
+    my $stamp = "$RECONCILE_STAMP_DIR/vzdump-sweep-$safe";
+    my $now   = time();
+    if (my $mt = (stat($stamp))[9]) {
+        return if ($now - $mt) < $ORPHAN_SWEEP_MIN_S;
+    }
+
+    my $min_age = $scfg->{tn_sweep_orphan_min_age_s} // 900;
+    my $prefix  = SNAPSHOT_CLONE_PREFIX;  # 'vzdump-'
+    my $root    = $scfg->{tn_dataset} // return;
+
+    # Fail-closed: a TN query failure here skips the sweep without
+    # updating the stamp, so the next poll retries.
+    my $datasets = eval {
+        _api_call($scfg, 'pool.dataset.query',
+            [ [ [ 'id', '^', "$root/$prefix" ] ],
+              { select => [ 'id', 'name', 'creation' ] } ]);
+    };
+    if (!$datasets) {
+        _log($scfg, 2, 'debug',
+            "[TrueNAS] sweep_orphan_vzdump_clones: dataset query failed, skipping: " . ($@ // ''));
+        return;
+    }
+
+    eval {
+        if (!-d $RECONCILE_STAMP_DIR) {
+            require File::Path;
+            File::Path::make_path($RECONCILE_STAMP_DIR, { mode => 0755 });
+        }
+        open(my $fh, '>', $stamp) or die "open: $!";
+        print $fh $now;
+        close($fh);
+    };
+
+    return unless ref($datasets) eq 'ARRAY' && @$datasets;
+
+    for my $ds (@$datasets) {
+        my $full = $ds->{id} // next;             # pool/dataset/.../vzdump-...-<hex>
+        my $zname = $ds->{name} // $full;
+        $zname =~ s{^.*/}{};                       # strip to leaf
+        next unless $zname =~ /^\Q$prefix\E/;
+
+        # Parse the parent zname out of the clone name. Pattern per
+        # _snapshot_clone_zname: "vzdump-<parent_zname>-<snapname>-<8hex>".
+        # Snapname for backups is always "vzdump", so match on the
+        # fixed "-vzdump-" marker before the 8 hex chars. Then verify
+        # by recomputing the hash — any mismatch means the dataset was
+        # not created by this plugin.
+        my ($parent_zname, $hash) = $zname =~ /^vzdump-(.+)-vzdump-([0-9a-f]{8})$/
+            or next;
+        my $expected = _snapshot_clone_zname($scfg, $parent_zname, 'vzdump');
+        next if $expected ne $zname;
+
+        # Age check — never reap a clone younger than the min age, to
+        # avoid racing a live backup on another node whose teardown
+        # just removed the snapshot.
+        my $creation = _creation_epoch($ds->{creation});
+        if (defined $creation && ($now - $creation) < $min_age) {
+            _log($scfg, 2, 'debug',
+                "[TrueNAS] sweep_orphan_vzdump_clones: $zname is only "
+                . ($now - $creation) . "s old (< $min_age), skipping");
+            next;
+        }
+
+        # Is the parent @vzdump snapshot still there? If yes, defer to
+        # the next vzdump's volume_snapshot self-heal (#163). The
+        # sweep only handles the "snapshot already cleaned up, clone
+        # still present" case.
+        my $parent_snap_id = "$root/$parent_zname\@vzdump";
+        my $snap_rows = eval {
+            _api_call($scfg, 'pool.snapshot.query',
+                [ [ [ 'id', '=', $parent_snap_id ] ], { select => [ 'id' ] } ]);
+        };
+        if ($@) {
+            _log($scfg, 2, 'debug',
+                "[TrueNAS] sweep_orphan_vzdump_clones: snapshot query failed for "
+                . "$parent_snap_id, skipping $zname: $@");
+            next;
+        }
+        if (ref($snap_rows) eq 'ARRAY' && @$snap_rows) {
+            _log($scfg, 2, 'debug',
+                "[TrueNAS] sweep_orphan_vzdump_clones: $parent_snap_id still "
+                . "present, leaving $zname for the self-heal path");
+            next;
+        }
+
+        _log($scfg, 0, 'info',
+            "[TrueNAS] sweep_orphan_vzdump_clones: reaping orphan $full "
+            . "(parent snapshot $parent_snap_id gone, age "
+            . (defined $creation ? ($now - $creation) : '?') . "s; #164)");
+        eval { _cleanup_orphan_vzdump_clone($scfg, $zname, $full) };
+        _log($scfg, 1, 'warning',
+            "[TrueNAS] sweep_orphan_vzdump_clones: cleanup of $full failed: $@") if $@;
+    }
+}
+
+# Normalize a pool.dataset.query "creation" value into a unix epoch.
+# TrueNAS ZFS returns it in either of two shapes depending on the
+# endpoint version:
+#   - the "deep" form, a hash whose source=NONE + rawvalue=<secs>
+#     (and "parsed" is a {$date => ms} MongoDB-style timestamp)
+#   - the "flat" form, a plain integer of seconds
+# Return undef on anything unrecognized (caller treats as "unknown age").
+sub _creation_epoch {
+    my ($v) = @_;
+    return undef unless defined $v;
+    if (ref($v) eq 'HASH') {
+        return $v->{rawvalue} + 0 if defined $v->{rawvalue};
+        if (ref($v->{parsed}) eq 'HASH' && defined $v->{parsed}{'$date'}) {
+            return int($v->{parsed}{'$date'} / 1000);
+        }
+    }
+    return $v + 0 if $v =~ /^\d+$/;
+    return undef;
+}
+
+# #164: tear down an orphan vzdump clone's TN-side state (targetextent,
+# extent, dataset). Differs from _teardown_snapshot_device in that we
+# have the clone zname directly and do NOT need the parent zname/snapname
+# at the call site. iSCSI + NVMe both handled.
+sub _cleanup_orphan_vzdump_clone {
+    my ($scfg, $clone_zname, $clone_full) = @_;
+    my $mode = $scfg->{tn_transport_mode} // 'iscsi';
+    if ($mode eq 'iscsi') {
+        eval {
+            _clear_cache(_cache_host_key($scfg));
+            my $extent = _resolve_extent_by_disk($scfg, $clone_zname);
+            if ($extent && defined $extent->{id}) {
+                my $target_id = eval { _resolve_target_id($scfg) };
+                if (defined $target_id) {
+                    my $tx_matches = _tn_targetextent_query_by_target_extent(
+                        $scfg, $target_id, $extent->{id}) // [];
+                    if (my $tx = $tx_matches->[0]) {
+                        eval { _api_call($scfg, 'iscsi.targetextent.delete',
+                            [ $tx->{id}, JSON::PP::true ]) };
+                    }
+                }
+                # Flush multipath map for this clone's WWID, best-effort.
+                if ($scfg->{tn_use_multipath} && $extent->{naa} && $extent->{naa} =~ /^0x/i) {
+                    (my $wwid = lc($extent->{naa})) =~ s/^0x/3/;
+                    eval { run_command(['multipath','-f',$wwid], outfunc=>sub{}, errfunc=>sub{}) };
+                }
+                eval { _api_call($scfg, 'iscsi.extent.delete',
+                    [ $extent->{id}, JSON::PP::false, JSON::PP::true ]) };
+            }
+            _clear_cache(_cache_host_key($scfg));
+        };
+        die $@ if $@;
+    } elsif ($mode eq 'nvme-tcp') {
+        _nvme_delete_namespace($scfg, $clone_zname, $clone_full);
+    }
+    # Dataset delete (bounded EBUSY retry via the configured budget).
+    _delete_dataset_with_retry($scfg, $clone_full);
 }
 
 # Robustly resolve the TrueNAS target id for a configured fully-qualified IQN.
@@ -10591,6 +10807,13 @@ sub status {
         eval { _floor_reconcile_wwids($storeid, $scfg) };
         _log($scfg, 2, 'debug', "[TrueNAS] status: floor_reconcile_wwids failed: $@") if $@;
     }
+
+    # #164: rate-limited sweep for orphan ephemeral vzdump clones whose
+    # parent @vzdump snapshot is already gone (volume_snapshot self-heal
+    # handles the still-present-snapshot case on the CT's next backup).
+    # Wrapped so a sweep failure can never break capacity reporting.
+    eval { _sweep_orphan_vzdump_clones($storeid, $scfg) };
+    _log($scfg, 2, 'debug', "[TrueNAS] status: sweep_orphan_vzdump_clones failed: $@") if $@;
 
     eval {
         my $ds = _get_cached($host_key, $status_method, _status_capacity_ttl_s($scfg));
