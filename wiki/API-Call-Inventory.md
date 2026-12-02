@@ -138,7 +138,7 @@ adding them to this list.
 
 ## Monitoring API drift
 
-For each release of TrueNAS SCALE:
+For each release of TrueNAS:
 
 1. On a system running the target release, capture the full method
    surface:

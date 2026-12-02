@@ -1776,7 +1776,7 @@ ip link show eth1
 - Multipath configuration appears correct
 
 **Root Cause**:
-This is a **known limitation** of TrueNAS SCALE's iSCSI implementation. The `MaxOutstandingR2T` parameter is hardcoded to `1`, which limits read parallelism across multiple paths.
+This is a **known limitation** of TrueNAS's iSCSI implementation. The `MaxOutstandingR2T` parameter is hardcoded to `1`, which limits read parallelism across multiple paths.
 
 **Verification**:
 ```bash
@@ -2067,7 +2067,7 @@ If troubleshooting doesn't resolve your issue:
 
 1. **Gather Information**:
    - Proxmox VE version: `pveversion`
-   - TrueNAS SCALE version
+   - TrueNAS version
    - Plugin configuration from `/etc/pve/storage.cfg`
    - Relevant log entries from Proxmox and TrueNAS
    - Network configuration details

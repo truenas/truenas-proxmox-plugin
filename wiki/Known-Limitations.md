@@ -647,10 +647,10 @@ plugin just doesn't expose it yet.
 
 ### Multipath Read Performance Limitation
 
-**Limitation**: Multipath read performance is constrained by iSCSI protocol limitations in TrueNAS SCALE
+**Limitation**: Multipath read performance is constrained by iSCSI protocol limitations in TrueNAS
 
 **Explanation**:
-- TrueNAS SCALE (as of version 25.04) sets `MaxOutstandingR2T=1` on iSCSI targets
+- TrueNAS (as of version 25.04) sets `MaxOutstandingR2T=1` on iSCSI targets
 - This limits each iSCSI session to **1 outstanding read request** at a time
 - Even with multiple paths configured, read operations cannot fully utilize aggregate bandwidth
 - Write operations are **not affected** (use immediate/unsolicited data transfer)
@@ -676,7 +676,7 @@ Parallel Read Performance: ~100-110 MB/s ✅
 **Technical Details**:
 - `MaxOutstandingR2T=1` is an iSCSI protocol parameter
 - Controls how many read requests can be in-flight simultaneously per session
-- TrueNAS SCALE does not currently expose this parameter for configuration
+- TrueNAS does not currently expose this parameter for configuration
 - Configuration files (`/etc/ctl.conf`, `/etc/scst.conf`) are auto-generated and manual edits are overwritten
 - This is a **known limitation** with an active feature request in the TrueNAS community
 
@@ -709,15 +709,15 @@ Parallel Read Performance: ~100-110 MB/s ✅
 
 5. **Monitor TrueNAS Feature Requests**
    - Feature request exists for configurable iSCSI parameters
-   - May be addressed in future TrueNAS SCALE releases
+   - May be addressed in future TrueNAS releases
    - Check TrueNAS forums for updates
 
 **Available Solution: NVMe/TCP**:
 - Use NVMe over TCP (NVMe-oF) to eliminate this limitation
 - NVMe protocol supports native parallelism and higher queue depths
-- Fully supported in this plugin version (requires TrueNAS SCALE 25.10+)
+- Fully supported in this plugin version (requires TrueNAS 25.10+)
 
-**Note**: This is a TrueNAS SCALE platform limitation, not a plugin configuration issue. Multipath is configured correctly and both paths are being utilized - the bottleneck is at the iSCSI protocol layer.
+**Note**: This is a TrueNAS platform limitation, not a plugin configuration issue. Multipath is configured correctly and both paths are being utilized - the bottleneck is at the iSCSI protocol layer.
 
 ## Platform Limitations
 

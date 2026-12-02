@@ -547,7 +547,7 @@ fio --name=read-test --filename=/dev/mapper/mpathe \
 
 **Important Performance Note**:
 
-Read performance may appear lower than expected in single-threaded benchmarks. This is due to TrueNAS SCALE's `MaxOutstandingR2T=1` setting, which limits read parallelism. **This is a platform limitation, not a configuration error.**
+Read performance may appear lower than expected in single-threaded benchmarks. This is due to TrueNAS's `MaxOutstandingR2T=1` setting, which limits read parallelism. **This is a platform limitation, not a configuration error.**
 
 - Both paths ARE being used (verify with diskstats)
 - Paths alternate rapidly (round-robin)

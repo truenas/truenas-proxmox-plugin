@@ -4,7 +4,7 @@ Technical reference for TrueNAS API integration used by the Proxmox VE Storage P
 
 ## Overview
 
-The plugin integrates with TrueNAS SCALE via WebSocket (JSON-RPC) only.
+The plugin integrates with TrueNAS via WebSocket (JSON-RPC) only.
 
 ## API Transport
 
@@ -27,7 +27,7 @@ tn_api_port 443        # or 80 for unencrypted
 - **Required for TrueNAS 25.10+**
 
 **Limitations**:
-- Requires TrueNAS SCALE 25.10+
+- Requires TrueNAS 25.10+
 
 ## Authentication
 
@@ -724,7 +724,7 @@ API keys stored in `/etc/pve/storage.cfg`:
 
 ## API Version Compatibility
 
-### TrueNAS SCALE Versions
+### TrueNAS Versions
 
 | Version | WebSocket | Bulk Ops | Notes |
 |---------|-----------|----------|-------|

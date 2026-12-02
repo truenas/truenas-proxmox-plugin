@@ -13,7 +13,7 @@ Package: truenas-proxmox-plugin
 Architecture: all
 Depends: pve-manager (>= 8.0.0), open-iscsi, multipath-tools, perl, libio-socket-ssl-perl, libcrypt-pbkdf2-perl, libcrypt-urandom-perl, liburi-perl, ${misc:Depends}, ${perl:Depends}
 Recommends: nvme-cli
-Description: TrueNAS SCALE storage plugin for Proxmox VE
+Description: TrueNAS storage plugin for Proxmox VE
  This package provides the TrueNAS Proxmox storage plugin for shared VM disk
- storage over iSCSI and NVMe/TCP. It integrates with TrueNAS SCALE via
+ storage over iSCSI and NVMe/TCP. It integrates with TrueNAS via
  WebSocket API calls to manage zvol-backed volumes and snapshots.

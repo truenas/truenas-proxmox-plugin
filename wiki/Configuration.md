@@ -411,7 +411,7 @@ tn_ipv6_by_path 0
 
 Selects the protocol for communicating with TrueNAS storage:
 - `iscsi`: Traditional iSCSI block storage (default, widely compatible)
-- `nvme-tcp`: NVMe over TCP (lower latency, reduced CPU overhead, requires TrueNAS SCALE 25.10+)
+- `nvme-tcp`: NVMe over TCP (lower latency, reduced CPU overhead, requires TrueNAS 25.10+)
 
 ```ini
 # iSCSI mode (default)
@@ -425,12 +425,12 @@ tn_transport_mode nvme-tcp
 - `tn_transport_mode` cannot be changed after storage creation (prevents volume orphaning)
 - Different transport modes have different required parameters:
   - **iSCSI mode**: Requires `tn_target_iqn`, `tn_discovery_portal` (port 3260)
-  - **NVMe/TCP mode**: Requires `tn_subsystem_nqn`, `tn_discovery_portal` (port 4420), TrueNAS SCALE 25.10+
+  - **NVMe/TCP mode**: Requires `tn_subsystem_nqn`, `tn_discovery_portal` (port 4420), TrueNAS 25.10+
 - Volume naming formats differ between modes (incompatible for migration)
 - See [NVMe-Setup.md](NVMe-Setup.md) for complete NVMe/TCP setup guide
 
 **When to Use NVMe/TCP:**
-- Modern infrastructure (TrueNAS SCALE 25.10+, Proxmox 9.x+)
+- Modern infrastructure (TrueNAS 25.10+, Proxmox 9.x+)
 - Performance-critical workloads (databases, high IOPS)
 - Lower latency requirements
 - CPU overhead reduction

@@ -20,7 +20,7 @@ running through them.
 **TrueNAS HA pair** (`h10-149a` / `h10-149b`):
 
 - Model class: NVMe-oF capable, dual-controller
-- TrueNAS SCALE: 25.10.4 (stable; pre-dates the NAS-140266 nvmet
+- TrueNAS: 25.10.4 (stable; pre-dates the NAS-140266 nvmet
   model-rewrite fix that lands in 26.0.0-BETA.3, and pre-dates the
   kernel nvmet-tcp `.get_mdts` fix needed for >1 MB transfers)
 - Controller A regular IP: `10.220.16.189`, IPMI/BMC: `10.220.2.97`

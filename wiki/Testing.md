@@ -44,7 +44,7 @@ runs anywhere the plugin's Perl dependencies are present.
 
 ### System Requirements
 - Proxmox VE 8.x or 9.x
-- TrueNAS SCALE with sufficient space (~10GB minimum)
+- TrueNAS with sufficient space (~10GB minimum)
 - Working storage configuration in `/etc/pve/storage.cfg`
 
 ## Basic Usage

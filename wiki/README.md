@@ -9,7 +9,7 @@ Official wiki home: <https://github.com/truenas/truenas-proxmox-plugin/wiki>
 ## Documentation Index
 
 ### Getting Started
-- **[Installation Guide](Installation.md)** - Complete installation instructions for Proxmox VE and TrueNAS SCALE, including single-node and cluster deployments
+- **[Installation Guide](Installation.md)** - Complete installation instructions for Proxmox VE and TrueNAS, including single-node and cluster deployments
 
 ### Configuration
 - **[Configuration Reference](Configuration.md)** - Complete reference for all configuration parameters with examples for different use cases
@@ -44,7 +44,7 @@ Official wiki home: <https://github.com/truenas/truenas-proxmox-plugin/wiki>
 **Installation**:
 - [Single Node Setup](Installation.md#single-node-installation)
 - [Cluster Deployment](Installation.md#cluster-installation)
-- [TrueNAS Configuration](Installation.md#truenas-scale-setup)
+- [TrueNAS Configuration](Installation.md#truenas-setup)
 - [Official APT Repository Setup](Installation.md#install-via-official-apt-repository)
 
 **Development / Maintainers**:
@@ -175,4 +175,4 @@ For issues not covered in documentation:
 
 **Version**: 2.1.23
 **Last Updated**: August 5, 2026
-**Compatibility**: Proxmox VE 8.x+, TrueNAS SCALE 25.10+
+**Compatibility**: Proxmox VE 8.x+, TrueNAS 25.10+

@@ -1,12 +1,12 @@
 <h1 align="center">TrueNAS Proxmox VE Storage Plugin</h1>
 
-<p align="center">A high-performance storage plugin for Proxmox VE that integrates TrueNAS SCALE via iSCSI or NVMe/TCP, featuring live snapshots, LXC container storage, ZFS integration, and cluster compatibility.</p>
+<p align="center">A high-performance storage plugin for Proxmox VE that integrates TrueNAS via iSCSI or NVMe/TCP, featuring live snapshots, LXC container storage, ZFS integration, and cluster compatibility.</p>
 
 ## Features
 
 - **Dual Transport Support** - iSCSI (traditional) or NVMe/TCP (lower latency) block storage
-- **iSCSI Block Storage** - Direct integration with TrueNAS SCALE via iSCSI targets
-- **NVMe/TCP Support** - Modern NVMe over TCP for reduced latency and CPU overhead (TrueNAS SCALE 25.10+)
+- **iSCSI Block Storage** - Direct integration with TrueNAS via iSCSI targets
+- **NVMe/TCP Support** - Modern NVMe over TCP for reduced latency and CPU overhead (TrueNAS 25.10+)
 - **LXC Container Storage** - Block-backed container rootfs support alongside VM disk storage
 - **ZFS Snapshots** - Instant, space-efficient snapshots via TrueNAS ZFS
 - **Live Snapshots** - Full VM state snapshots including RAM (vmstate)
@@ -288,9 +288,9 @@ for the full writeup.
 
 **See [wiki/NVMe-Setup.md](wiki/NVMe-Setup.md) for complete NVMe/TCP setup guide.**
 
-### TrueNAS SCALE Setup
+### TrueNAS Setup
 
-Minimum TrueNAS SCALE version: **25.10** (Goldeye). Both iSCSI and
+Minimum TrueNAS version: **25.10** (Goldeye). Both iSCSI and
 NVMe/TCP share this floor.
 
 #### 1. Create a dataset
@@ -300,7 +300,7 @@ Navigate to **Datasets** → **Add Dataset**:
 - **Parent**: your storage pool (e.g. `tank`)
 - **Dataset Preset**: Generic
 
-#### 2. Set up iSCSI — TrueNAS SCALE 25.10 (Goldeye)
+#### 2. Set up iSCSI — TrueNAS 25.10 (Goldeye)
 
 **(a) Enable the iSCSI service.** Nav: **System** → **Services**.
 In the iSCSI row, click the play button under **Status**, and
@@ -360,7 +360,7 @@ value immediately — TN shows it only once. Paste it into
 For a least-privilege API user instead of root, see
 [API Permissions](wiki/API-Permissions.md).
 
-#### 3. Set up iSCSI — TrueNAS SCALE 26.0 and later
+#### 3. Set up iSCSI — TrueNAS 26.0 and later
 
 Nearly identical to 25.10. Follow (a) through (d) above, with
 these cosmetic deltas:
@@ -471,12 +471,12 @@ Comprehensive documentation is available in the [Wiki](wiki/):
 
 ## Important: TrueNAS API Changes
 
-**TrueNAS SCALE 25.10+ Required**: This plugin requires TrueNAS SCALE 25.10 or later. WebSocket API is the only supported transport method.
+**TrueNAS 25.10+ Required**: This plugin requires TrueNAS 25.10 or later. WebSocket API is the only supported transport method.
 
 ## Requirements
 
 - **Proxmox VE** 8.x or later (9.x recommended)
-- **TrueNAS SCALE** 25.10 or later
+- **TrueNAS** 25.10 or later
 - Network connectivity between Proxmox nodes and TrueNAS (iSCSI on port 3260, WebSocket API on port 443)
 
 ## Support
@@ -488,7 +488,7 @@ For issues, questions, or contributions:
 
 ## License
 
-This project is provided as-is for use with Proxmox VE and TrueNAS SCALE.
+This project is provided as-is for use with Proxmox VE and TrueNAS.
 
 ---
 

@@ -26,7 +26,7 @@ This guide covers setting up NVMe over TCP (NVMe/TCP) storage with the TrueNAS P
 ## Prerequisites
 
 **TrueNAS Requirements:**
-- TrueNAS SCALE 25.10.0 or later
+- TrueNAS 25.10.0 or later
 - ZFS pool and dataset configured
 - Network connectivity between TrueNAS and Proxmox hosts
 - NVMe-oF Target service available
@@ -42,7 +42,7 @@ This guide covers setting up NVMe over TCP (NVMe/TCP) storage with the TrueNAS P
 - Low-latency network recommended (1GbE minimum, 10GbE+ preferred)
 - For multipath: Multiple network interfaces configured
 
-**Note**: TrueNAS SCALE 25.10+ automatically defaults to port 4420 for NVMe/TCP. Manual port specification is optional unless using a non-standard port.
+**Note**: TrueNAS 25.10+ automatically defaults to port 4420 for NVMe/TCP. Manual port specification is optional unless using a non-standard port.
 
 ## TrueNAS Configuration
 
@@ -220,7 +220,7 @@ truenasplugin: truenas-nvme
     shared 1
 ```
 
-> **About `tn_api_insecure 1`:** TrueNAS SCALE ships with a self-signed
+> **About `tn_api_insecure 1`:** TrueNAS ships with a self-signed
 > HTTPS certificate out of the box, and the plugin's default
 > transport (`tn_api_scheme = wss`) verifies the server certificate.
 > With the default cert the WebSocket handshake fails on cert
@@ -270,7 +270,7 @@ truenasplugin: truenas-nvme
 **Important Notes:**
 - TrueNAS 25.10+ is required for NVMe-oF operations
 - The default port for NVMe/TCP is `4420` (different from iSCSI's `3260`)
-- TrueNAS SCALE 25.10+ automatically uses port 4420; manual specification is optional
+- TrueNAS 25.10+ automatically uses port 4420; manual specification is optional
 - `tn_subsystem_nqn` cannot be changed after creation (prevents orphaned volumes)
 
 ### Verify Connection
@@ -569,7 +569,7 @@ Migrating from iSCSI to NVMe/TCP requires creating new storage and moving VM dis
 
 The plugin does not set a default block size; if `tn_zvol_blocksize` is
 omitted, the zvol inherits TrueNAS's `pool.dataset.create` default
-(16K on TrueNAS SCALE 25.10.x). Tuning suggestions for NVMe/TCP
+(16K on TrueNAS 25.10.x). Tuning suggestions for NVMe/TCP
 workloads:
 
 ```ini

@@ -41,7 +41,7 @@ NVMe/TCP), rather than on file-based NFS or SMB integration.
 ## 1. Integration Overview
 
 The TrueNAS Proxmox Plugin is an official storage backend for Proxmox
-Virtual Environment (PVE). It provisions ZFS volumes on TrueNAS SCALE
+Virtual Environment (PVE). It provisions ZFS volumes on TrueNAS
 25.10 (or later) via the TrueNAS API, publishes them to PVE as either
 iSCSI LUNs or NVMe-oF namespaces, and integrates the resulting devices
 into the standard PVE storage lifecycle (create, snapshot, clone,
@@ -98,7 +98,7 @@ Software:
 
 - **Proxmox VE** 8.x or later (9.x recommended when using volume-chain
   snapshots).
-- **TrueNAS SCALE** 25.10 or later for both transports. NVMe/TCP has
+- **TrueNAS** 25.10 or later for both transports. NVMe/TCP has
   no earlier floor than iSCSI — they share the 25.10 baseline.
   **Caveat**: TN 25.10.4 ships without the `nvmet` MDTS kernel patch
   (GitHub #96) and can silently corrupt data under NVMe/TCP. Until
@@ -417,7 +417,7 @@ Caveats:
 - `api_key.create` cannot attach roles directly to a key; the key
   inherits its user's roles through group membership + Privilege as
   shown above.
-- This role set has been verified against TrueNAS SCALE 25.10.2.1.
+- This role set has been verified against TrueNAS 25.10.2.1.
   Re-verify against the release in use if TrueNAS changes its
   method-to-role mapping in a materially newer version.
 

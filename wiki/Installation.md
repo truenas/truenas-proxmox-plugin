@@ -29,7 +29,7 @@ Complete installation instructions for the TrueNAS Proxmox VE Storage Plugin.
 - [Automated Installation (Recommended)](#automated-installation-recommended)
 - [Manual Installation](#manual-installation)
 - [Requirements](#requirements)
-- [TrueNAS SCALE Setup](#truenas-scale-setup)
+- [TrueNAS Setup](#truenas-setup)
 - [Post-Installation Verification](#post-installation-verification)
 - [Troubleshooting Installation](#troubleshooting-installation)
 
@@ -754,7 +754,7 @@ If you prefer manual installation or need more control over the process, follow 
 
 ### Software Requirements
 - **Proxmox VE** - 8.x or later (9.x recommended for volume chains)
-- **TrueNAS SCALE** - 25.10 or later (required)
+- **TrueNAS** - 25.10 or later (required)
 
 - **Perl** - 5.36 or later (included with Proxmox VE)
 
@@ -883,9 +883,9 @@ iscsiadm -m session
 multipath -ll
 ```
 
-## TrueNAS SCALE Setup
+## TrueNAS Setup
 
-Minimum TrueNAS SCALE version: **25.10** (Goldeye). Both iSCSI and
+Minimum TrueNAS version: **25.10** (Goldeye). Both iSCSI and
 NVMe/TCP share this floor.
 
 The TN UI changed between the 25.10 Goldeye and 26.0 release lines.
@@ -910,7 +910,7 @@ zfs set compression=lz4 tank/proxmox
 zfs set atime=off tank/proxmox
 ```
 
-### 2. iSCSI setup — TrueNAS SCALE 25.10 (Goldeye)
+### 2. iSCSI setup — TrueNAS 25.10 (Goldeye)
 
 #### 2a. Enable the iSCSI service
 
@@ -1010,7 +1010,7 @@ Alternative: a dedicated non-root user with a least-privilege API
 key. See [Minimum API Permissions](API-Permissions.md) for the
 exact role set, verified method-by-method against TrueNAS RBAC.
 
-### 3. iSCSI setup — TrueNAS SCALE 26.0 and later
+### 3. iSCSI setup — TrueNAS 26.0 and later
 
 The 26.x UI is nearly identical to 25.10 for the setup covered in
 section 2. Follow steps 2a through 2d above, with these cosmetic

@@ -132,7 +132,7 @@ Copy the `key` value from step 4's response into `tn_api_key` in `storage.cfg` (
 
 - **Roles are global, not dataset-scoped.** `DATASET_WRITE`/`DATASET_DELETE` let the key touch *any* dataset on the TrueNAS system, not just the one configured in `tn_dataset`. TrueNAS's RBAC model authorizes at the method level, not per-resource - there's no built-in way to confine a role to a single dataset subtree.
 - **`api_key.create` only takes a `username`.** There's no way to assign roles to a key directly; the key inherits its owning user's roles, which come from group membership + an attached Privilege, as shown above.
-- **This is verified against TrueNAS SCALE 25.10.2.1.** Role names and method-to-role mappings come from that version's `core.get_methods` output. Re-verify with the same command if running a materially newer TrueNAS release.
+- **This is verified against TrueNAS 25.10.2.1.** Role names and method-to-role mappings come from that version's `core.get_methods` output. Re-verify with the same command if running a materially newer TrueNAS release.
 - **The `install.sh` wizard's optional "detect available portal IPs" step calls `interface.query`, which requires `READONLY_ADMIN` or `NETWORK_INTERFACE_READ` - neither is in the least-privilege role set above.** A least-privilege key still authenticates fine (the wizard's health check uses `auth.me` and never `system.info`, as of the `alpha` branch), but the auto-suggested portal-IP list will be empty. Enter the portal IP by hand instead. Both roles would broaden the key's reach beyond what the plugin needs; adding them just to placate the wizard is not recommended.
 
 ## install.sh vs. the plugin runtime
@@ -158,4 +158,4 @@ Prior to the `alpha` branch fix for issue #113, the health check used `system.in
 This role set was derived by:
 1. Grepping every `_api_call`/`_api_call_mutate`/`core.bulk` call site in `TrueNASPlugin.pm` for the literal method name passed
 2. Cross-referencing each method against `core.get_methods`, which returns the exact `roles` array TrueNAS itself enforces per method (ground truth from the middleware, not documentation)
-3. Live-testing the resulting role set end-to-end on TrueNAS SCALE 25.10.2.1: disk alloc/resize/delete, snapshot create/rollback/delete, linked clone (`create_base`/`clone_image`), the vzdump-style ephemeral snapshot clone path (`activate_volume`/`deactivate_volume` with a snapshot name), and LXC `rootdir` volumes - on both iSCSI and NVMe-TCP transports
+3. Live-testing the resulting role set end-to-end on TrueNAS 25.10.2.1: disk alloc/resize/delete, snapshot create/rollback/delete, linked clone (`create_base`/`clone_image`), the vzdump-style ephemeral snapshot clone path (`activate_volume`/`deactivate_volume` with a snapshot name), and LXC `rootdir` volumes - on both iSCSI and NVMe-TCP transports

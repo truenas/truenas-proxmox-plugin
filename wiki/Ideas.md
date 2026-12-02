@@ -1064,8 +1064,8 @@ Standards-Version: 4.5.0
 Package: pve-storage-truenas
 Architecture: all
 Depends: pve-manager (>= 8.0), perl
-Description: TrueNAS SCALE storage plugin for Proxmox VE
- Integrates TrueNAS SCALE with Proxmox VE via iSCSI with
+Description: TrueNAS storage plugin for Proxmox VE
+ Integrates TrueNAS with Proxmox VE via iSCSI with
  advanced features including live snapshots, ZFS integration,
  and cluster compatibility.
 ```
@@ -1269,8 +1269,8 @@ sub list_nvme_devices {
 
 **Implementation Considerations**:
 
-1. **TrueNAS SCALE Support**:
-   - Verify NVMe-oF support in TrueNAS SCALE API (available in newer versions)
+1. **TrueNAS Support**:
+   - Verify NVMe-oF support in TrueNAS API (available in newer versions)
    - Check API endpoints: `/nvmeof/namespace`, `/nvmeof/subsystem`, `/nvmeof/target`
    - Support for NVMe/TCP should be prioritized (most compatible)
 
