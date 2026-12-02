@@ -6398,7 +6398,7 @@ validate_storage_name() {
     local name="$1"
     # Must start with a lowercase letter, contain only lowercase letters/numbers/hyphens/underscores/dots,
     # end with a lowercase letter or number, and be at least 2 characters.
-    # Uppercase is rejected: TrueNAS SCALE enforces lowercase-only for iSCSI target and NVMe
+    # Uppercase is rejected: TrueNAS enforces lowercase-only for iSCSI target and NVMe
     # subsystem names, so an uppercase storage name would cause provisioning to fail at the API layer.
     if [[ ${#name} -lt 2 ]]; then
         return 1
@@ -8028,7 +8028,7 @@ generate_iqn() {
     year_month=$(date +%Y-%m)
 
     # Format: iqn.YYYY-MM.org.freenas.ctl:storage-name
-    # Lowercase the suffix: TrueNAS SCALE enforces lowercase-only target names
+    # Lowercase the suffix: TrueNAS enforces lowercase-only target names
     echo "iqn.${year_month}.org.freenas.ctl:${storage_name,,}"
 }
 
@@ -8296,7 +8296,7 @@ generate_nqn() {
     year_month=$(date +%Y-%m)
 
     # Format: nqn.YYYY-MM.org.freenas.ctl:storage-name
-    # Lowercase the suffix: TrueNAS SCALE enforces lowercase-only subsystem names
+    # Lowercase the suffix: TrueNAS enforces lowercase-only subsystem names
     echo "nqn.${year_month}.org.freenas.ctl:${storage_name,,}"
 }
 

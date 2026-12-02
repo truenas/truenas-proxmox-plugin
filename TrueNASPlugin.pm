@@ -1343,7 +1343,7 @@ sub check_config {
     $opts->{shared} = 1;
 
     # Backward compatibility: accept legacy api_transport without breaking config parsing.
-    # TrueNAS SCALE API is WebSocket-only in current plugin versions.
+    # TrueNAS API is WebSocket-only in current plugin versions.
     if (defined $opts->{tn_api_transport}) {
         my $legacy_transport = lc($opts->{tn_api_transport} // '');
 
@@ -12705,7 +12705,7 @@ sub cluster_lock_storage {
     # cfs_lock_storage that serializes EVERY storage op across ALL nodes.
     # That's the right primitive for local storages (local, LVM) where
     # concurrent PVE-side metadata mutation would corrupt state, but for
-    # a network storage like TrueNAS SCALE it's redundant and actively
+    # a network storage like TrueNAS it's redundant and actively
     # harmful under load: TrueNAS's own middleware already serializes
     # conflicting mutations (iscsi.extent.create name-uniqueness,
     # iscsi.targetextent LUN assignment, ZFS dataset name uniqueness),
