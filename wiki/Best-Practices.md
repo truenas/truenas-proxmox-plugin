@@ -143,7 +143,7 @@ For `tn_dataset` children the plugin creates:
 
 ### iSCSI vs NVMe/TCP
 
-Both are supported. Pick one per storage entry via `tn_transport`.
+Both are supported. Pick one per storage entry via `tn_transport_mode`.
 
 | Aspect | iSCSI | NVMe/TCP |
 |---|---|---|
@@ -413,9 +413,11 @@ Do not give the plugin's API key `Full Admin`. See
 minimum role set. The plugin's audit is what the file records; do not
 grant beyond it.
 
-Store the API key via `tn_api_key_file` (a path readable only by
-`root:root`) instead of inline `tn_api_key` in `storage.cfg`. The latter
-is world-readable to `www-data` on a stock PVE install.
+The API key is set with `tn_api_key` and is stored inline in
+`/etc/pve/storage.cfg`; the plugin has no key-file option. That file is
+mode `0640 root:www-data` and is replicated to every cluster node, so
+the least-privilege role set above is the control that limits what a
+leaked key can do.
 
 ### DH-HMAC-CHAP for NVMe/TCP
 
@@ -439,12 +441,12 @@ Single-node iSCSI:
 ```
 truenasplugin: truenas-iscsi
         tn_api_host 192.168.1.68
-        tn_api_key_file /etc/pve/priv/truenas-iscsi.key
+        tn_api_key <api-key>
         tn_api_scheme wss
         tn_dataset tank/proxmox/prod
         tn_target_iqn iqn.2005-10.org.freenas.ctl:proxmox
         tn_discovery_portal 192.168.1.68:3260
-        tn_transport iscsi
+        tn_transport_mode iscsi
         tn_use_multipath 1
         tn_portals 10.10.10.68:3260,10.10.11.68:3260
         shared 1
@@ -455,10 +457,10 @@ Same TrueNAS, NVMe/TCP transport:
 ```
 truenasplugin: truenas-nvme
         tn_api_host 192.168.1.68
-        tn_api_key_file /etc/pve/priv/truenas-nvme.key
+        tn_api_key <api-key>
         tn_api_scheme wss
         tn_dataset tank/proxmox/prod-nvme
-        tn_transport nvme-tcp
+        tn_transport_mode nvme-tcp
         tn_subsystem_nqn nqn.2011-06.com.truenas:proxmox-nvme
         tn_portals 10.10.10.68:4420,10.10.11.68:4420
         shared 1

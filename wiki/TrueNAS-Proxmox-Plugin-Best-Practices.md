@@ -83,7 +83,7 @@ TrueNAS as backing store.
 | NFS | Yes (via native Proxmox) | Not implemented by this plugin | ISO libraries, backup targets, mixed file/block deployments | Use Proxmox's built-in NFS storage type; ensure UID/GID mapping is consistent. |
 | SMB | Yes (via native Proxmox) | Not implemented by this plugin | Windows-adjacent workloads, mixed OS environments | Not suitable for VM disk images. |
 
-The `tn_transport` option on each storage entry selects `iscsi` or
+The `tn_transport_mode` option on each storage entry selects `iscsi` or
 `nvme-tcp`. Do not run both transports against the same dataset from the
 same Proxmox cluster — provision two datasets and two storage entries if
 you need both.
@@ -293,12 +293,12 @@ Single-node iSCSI:
 ```
 truenasplugin: truenas-iscsi
     tn_api_host 192.168.1.68
-    tn_api_key_file /etc/pve/priv/truenas-iscsi.key
+    tn_api_key <api-key>
     tn_api_scheme wss
     tn_dataset tank/proxmox/prod
     tn_target_iqn iqn.2005-10.org.freenas.ctl:proxmox
     tn_discovery_portal 192.168.1.68:3260
-    tn_transport iscsi
+    tn_transport_mode iscsi
     tn_use_multipath 1
     tn_portals 10.10.10.68:3260,10.10.11.68:3260
     shared 1
@@ -309,29 +309,29 @@ Same TrueNAS, NVMe/TCP transport:
 ```
 truenasplugin: truenas-nvme
     tn_api_host 192.168.1.68
-    tn_api_key_file /etc/pve/priv/truenas-nvme.key
+    tn_api_key <api-key>
     tn_api_scheme wss
     tn_dataset tank/proxmox/prod-nvme
-    tn_transport nvme-tcp
+    tn_transport_mode nvme-tcp
     tn_subsystem_nqn nqn.2011-06.com.truenas:proxmox-nvme
     tn_portals 10.10.10.68:4420,10.10.11.68:4420
     shared 1
 ```
 
-Store the API key in a root-owned key file referenced by
-`tn_api_key_file`, not inline via `tn_api_key`. `/etc/pve/storage.cfg`
-is world-readable to the `www-data` user on a stock Proxmox install; a
-key file is not.
+The API key is set with `tn_api_key` and is stored inline in
+`/etc/pve/storage.cfg`; the plugin has no key-file option. That file is
+mode `0640 root:www-data` and is replicated to every cluster node, so
+grant the API user only the roles listed in §3.8.
 
 Key parameters (a subset of the full option set):
 
 | Parameter | Purpose | Default |
 |---|---|---|
 | `tn_api_host` | TrueNAS management hostname or IP | (required) |
-| `tn_api_key` / `tn_api_key_file` | API key (inline) or path to file containing it | (one required) |
+| `tn_api_key` | TrueNAS API key | (required) |
 | `tn_api_scheme` | `wss` (recommended) or `ws` | `wss` |
 | `tn_dataset` | ZFS dataset that will hold this storage's zvols | (required) |
-| `tn_transport` | `iscsi` or `nvme-tcp` | `iscsi` |
+| `tn_transport_mode` | `iscsi` or `nvme-tcp` | `iscsi` |
 | `tn_target_iqn` | iSCSI target IQN (iSCSI only) | (required for iSCSI) |
 | `tn_discovery_portal` | Discovery portal `IP:PORT` (iSCSI only) | (required for iSCSI) |
 | `tn_subsystem_nqn` | NVMe subsystem NQN (NVMe/TCP only) | (required for NVMe/TCP) |
@@ -405,8 +405,8 @@ attached Privilege object. Set this up once in the TrueNAS web UI:
    `proxmox-plugin-key`, and save. **Copy the returned key value
    immediately** — TrueNAS will not display it again.
 
-Paste the key into the file that `tn_api_key_file` in `storage.cfg`
-points to (owned by root, mode `0600`). Drop the iSCSI or NVMe/TCP
+Set the key as `tn_api_key` on the storage entry (Add Storage dialog,
+or `pvesm set <storage> --tn_api_key <key>`). Drop the iSCSI or NVMe/TCP
 role subset in step 2 if the site uses only one transport.
 
 Caveats:
@@ -502,7 +502,7 @@ owns will surface as an opaque rollback failure inside Proxmox.
 - Configure two portals on separate VLANs and enable `tn_use_multipath`.
 - Isolate storage traffic on a dedicated VLAN with jumbo frames.
 - Provision templates and prefer linked clones for repeated VM builds.
-- Store TrueNAS API keys in `tn_api_key_file`, not inline.
+- Give the TrueNAS API key only the roles listed in §3.8.
 
 ### 4.6 Known Limitations
 
@@ -581,8 +581,7 @@ For paste-ready bug reports, include the plugin version
   portals.
 - Apply the tested iSCSI HA timeouts on every Proxmox node.
 - Use Proxmox templates plus linked clones for repeated VM provisioning.
-- Store the TrueNAS API key in a root-owned `tn_api_key_file`, and grant
-  the API user only the roles listed in §3.8.
+- Grant the TrueNAS API user only the roles listed in §3.8.
 - Coordinate snapshot naming with any TrueNAS Periodic Snapshot Task
   running on the same dataset.
 
