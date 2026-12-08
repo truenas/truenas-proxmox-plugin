@@ -1,6 +1,6 @@
 # Multi-Tenancy / Shared TrueNAS
 
-Guide for safely sharing a single TrueNAS appliance across multiple Proxmox clusters or standalone nodes.
+Guide for safely sharing a single TrueNAS appliance across multiple Proxmox clusters or standalone nodes, and for separating tenants inside one cluster with Proxmox resource pools.
 
 ## Table of Contents
 
@@ -13,6 +13,11 @@ Guide for safely sharing a single TrueNAS appliance across multiple Proxmox clus
   - [Separate Datasets, Shared Target](#separate-datasets-shared-target)
   - [Separate Datasets, Separate Targets](#separate-datasets-separate-targets)
 - [Separating an Already-Shared Deployment](#separating-an-already-shared-deployment)
+- [Tenants Inside One Cluster: Proxmox Resource Pools](#tenants-inside-one-cluster-proxmox-resource-pools)
+  - [What a Resource Pool Does and Does Not Do](#what-a-resource-pool-does-and-does-not-do)
+  - [One Storage Entry per Tenant](#one-storage-entry-per-tenant)
+  - [Capacity Limits with ZFS Quotas](#capacity-limits-with-zfs-quotas)
+  - [Limits of This Approach](#limits-of-this-approach)
 
 ---
 
@@ -242,6 +247,95 @@ Once all VMs are confirmed working on the new dataset, remove the old shared res
    ./install.sh
    # Choose: Diagnostics > Cleanup orphaned resources
    ```
+
+## Tenants Inside One Cluster: Proxmox Resource Pools
+
+Everything above is about separate clusters sharing one TrueNAS. A different question is how to separate tenants (teams, customers, projects) **inside a single cluster**. Proxmox resource pools are the tool for that, but they only cover part of the job.
+
+### What a Resource Pool Does and Does Not Do
+
+A resource pool (`/pool/<name>`) is a named group of guests and storages. Permissions granted on the pool apply to every member, and backup jobs can select guests by pool.
+
+| A pool provides | A pool does not provide |
+|---|---|
+| Delegated permissions over member VMs, containers and storages | Any CPU, memory or disk quota |
+| A selector for backup jobs and the GUI pool view | Any separation of data on TrueNAS |
+
+The plugin is not aware of pools. Proxmox checks pool permissions before it calls the plugin, and the plugin only receives the storage ID, the VM ID and the volume name. A `truenasplugin` storage can be a pool member like any other storage type.
+
+**Consequence:** two pools that share one storage entry also share its dataset, its target or subsystem, and its free space. VM IDs are unique within a cluster, so their volumes do not collide, but nothing stops one tenant from filling the dataset.
+
+### One Storage Entry per Tenant
+
+For a real storage boundary, give each tenant its own storage entry backed by its own dataset and its own target or subsystem, and add that entry to the tenant's pool. The same isolation rules as for separate clusters apply; see [What Happens When Isolation Is Incomplete](#what-happens-when-isolation-is-incomplete).
+
+| Layer | Mechanism | Where |
+|---|---|---|
+| Who may use the storage | Pool ACL on the storage entry | Proxmox |
+| How much space the tenant may use | ZFS quota on the tenant's dataset | TrueNAS |
+| Snapshot retention and replication | Tasks on the tenant's dataset | TrueNAS |
+
+**Example storage.cfg entries (one cluster, two tenants):**
+
+```ini
+truenasplugin: tenant-a-storage
+    tn_api_host 10.0.0.100
+    tn_api_key 1-tenant-a-key
+    tn_dataset tank/proxmox-tenant-a
+    tn_target_iqn iqn.2005-10.org.freenas.ctl:tenant-a
+    tn_discovery_portal 10.0.0.100:3260
+    content images
+    shared 1
+
+truenasplugin: tenant-b-storage
+    tn_api_host 10.0.0.100
+    tn_api_key 1-tenant-b-key
+    tn_dataset tank/proxmox-tenant-b
+    tn_target_iqn iqn.2005-10.org.freenas.ctl:tenant-b
+    tn_discovery_portal 10.0.0.100:3260
+    content images
+    shared 1
+```
+
+**Create the pool, add the storage, and delegate access:**
+
+```bash
+pveum pool add tenant-a --comment "Tenant A"
+pvesh set /pools/tenant-a --storage tenant-a-storage
+
+# Members of this group may manage the pool's guests and allocate disks on its storage
+pveum acl modify /pool/tenant-a --groups tenant-a-admins --roles PVEVMAdmin
+pveum acl modify /pool/tenant-a --groups tenant-a-admins --roles PVEDatastoreUser
+```
+
+`PVEDatastoreUser` grants `Datastore.AllocateSpace` and `Datastore.Audit`, which is what a tenant needs to create and resize disks. Users with no permission on `tenant-b-storage` cannot allocate on it or see it.
+
+Create new guests directly in the pool so they inherit its permissions:
+
+```bash
+qm create 201 --pool tenant-a --scsi0 tenant-a-storage:32 --memory 2048 --net0 virtio,bridge=vmbr0
+```
+
+### Capacity Limits with ZFS Quotas
+
+Proxmox pools have no quota, so set the limit on the tenant's dataset in TrueNAS:
+
+```bash
+# On TrueNAS (or Datasets > Edit > Quota for this dataset and all children)
+zfs set quota=500G tank/proxmox-tenant-a
+```
+
+Use `quota`, not `refquota`. The plugin's volumes are child zvols of the dataset, and only `quota` counts children.
+
+The plugin reports the quota to Proxmox: when the dataset has a quota, the storage's **Total** in `pvesm status` and the GUI is the quota, and **Available** is what remains of it. A tenant therefore sees its own limit, not the size of the TrueNAS pool. An allocation that would exceed the quota fails with the error TrueNAS returns.
+
+With sparse volumes (`tn_sparse 1`) the quota is charged for data actually written. Without it, each volume is charged for its full size when created.
+
+### Limits of This Approach
+
+- Pools control who may **use** a storage entry from Proxmox. Anyone with root on a Proxmox node, or with the TrueNAS API key, is not constrained by them.
+- A guest can belong to only one pool. A storage entry can belong to several, which re-creates the shared-storage case above.
+- Each additional storage entry adds its own target or subsystem and its own status polling on every node. Plan for that if the number of tenants is large.
 
 ## See Also
 - [Configuration Reference](Configuration.md) - All storage configuration parameters
