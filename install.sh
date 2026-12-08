@@ -12847,10 +12847,32 @@ rollback_cluster_to_artifact() {
     base=$(basename "$artifact")
     local ok_count=0 fail_count=0
 
+    # A broker-era module cannot work on a node that has no broker unit; the
+    # local rollback and both .pm installers already refuse that combination.
+    local pm_needs_broker=false
+    if [[ "$kind" != "deb" ]] && plugin_file_requires_broker "$artifact"; then
+        pm_needs_broker=true
+    fi
+
     for entry in "${remotes[@]}"; do
         local node_name="${entry%%:*}"
         local node_ip="${entry##*:}"
         info "Rolling back $node_name ($node_ip) to $(basename "$artifact")..."
+
+        if [[ "$pm_needs_broker" == "true" ]]; then
+            local unit_rc=0
+            ssh -n -o ConnectTimeout=10 -o BatchMode=yes "root@${node_ip}" \
+                "test -f /usr/lib/systemd/system/truenas-plugin-broker.service" >/dev/null 2>&1 || unit_rc=$?
+            if [[ $unit_rc -eq 1 ]]; then
+                error "$node_name: this plugin version requires the truenas-plugin-broker service, which is not installed on that node; not restoring the module. Roll back to a package (.deb) backup instead."
+                fail_count=$((fail_count + 1))
+                continue
+            elif [[ $unit_rc -ne 0 ]]; then
+                error "$node_name: could not check for the broker unit over SSH"
+                fail_count=$((fail_count + 1))
+                continue
+            fi
+        fi
 
         if ! scp -o ConnectTimeout=10 -o BatchMode=yes "$artifact" "root@${node_ip}:${BACKUP_DIR}/${base}" >/dev/null 2>&1; then
             error "$node_name: failed to transfer artifact"
