@@ -14,6 +14,7 @@ The plugin includes several tools to simplify installation, testing, cluster man
 
 **Standalone Tools**:
 - **[Development Test Suite](#development-test-suite)** - **Development/testing only** - Comprehensive plugin testing
+- **[Memory-State Snapshot Rollback Test](#memory-state-snapshot-rollback-test)** - Verifies snapshot with RAM and rollback
 - **[Debug Logging System](#debug-logging-system)** - Diagnostic logging for troubleshooting
 
 **Note**: Cluster-wide updates and version checking are now integrated into the installer menu. Standalone scripts for these functions have been removed in favor of the interactive installer.
@@ -22,7 +23,8 @@ The plugin includes several tools to simplify installation, testing, cluster man
 
 ```
 tools/
-└── dev-truenas-plugin-full-function-test.sh  # Development test suite (⚠️ DEV ONLY)
+├── dev-truenas-plugin-full-function-test.sh  # Development test suite (⚠️ DEV ONLY)
+└── test-vmstate-rollback.sh                  # Snapshot-with-RAM + rollback regression test
 ```
 
 **Note**: Most tools are now integrated into the interactive installer (`install.sh`). The standalone development test suite remains for development purposes only.
@@ -395,6 +397,42 @@ jobs:
 - [Production Test Suite](#production-test-suite) - For production validation
 - [Debug Logging System](#debug-logging-system) - For detailed diagnostics
 - [Health Check Tool](#health-check-tool) - For quick health validation
+
+---
+
+## Memory-State Snapshot Rollback Test
+
+`tools/test-vmstate-rollback.sh` checks that a VM snapshot taken with its RAM (`qm snapshot --vmstate 1`) can be rolled back, and that the rollback restores both the guest's memory and its disk. It works on iSCSI and NVMe/TCP storages.
+
+```bash
+./tools/test-vmstate-rollback.sh STORAGE_ID [VMID] [ISO_VOLID]
+
+# Example
+./tools/test-vmstate-rollback.sh truenas-storage
+```
+
+| Argument | Default | Meaning |
+|---|---|---|
+| `STORAGE_ID` | (required) | An active `truenasplugin` storage |
+| `VMID` | `890` | VM ID for the temporary test VM |
+| `ISO_VOLID` | `local:iso/FreeBSD-15.0-RELEASE-amd64-bootonly.iso` | A bootable ISO that stops at a text prompt and accepts keyboard input |
+
+Run it as root on a Proxmox node. It exits 0 on pass and writes a log to `/var/tmp/vmstate-rollback-test-<storage>.log`.
+
+**What it checks:**
+
+- The state volume (`vm-<vmid>-state-<snapshot>`) is allocated on the storage under test
+- The VM keeps running through the snapshot and is running again after the rollback
+- Guest RAM is restored: a marker typed into the console before the snapshot is in memory after the rollback, and a marker typed after the snapshot is gone
+- Disk contents are restored to the pre-snapshot pattern
+- The guest still accepts input after the rollback
+- Deleting the snapshot removes the state volume, and destroying the VM leaves no volumes behind
+
+The test needs no guest agent. It types markers into the guest console and searches a host-side dump of the VM's memory for them.
+
+**Safety:** the test creates one VM named `vmstate-rollback-test` with a 1 GiB disk and removes it afterwards. It refuses to run if `VMID` already belongs to a VM with a different name, and it only accepts an active `truenasplugin` storage.
+
+**Limitations:** the guest is small (512 MB, idle at a boot-loader prompt), with one disk and one snapshot, on the node where the script runs. It does not cover large or busy guests, multi-disk VMs, snapshot chains, or rollback after migration.
 
 ---
 
