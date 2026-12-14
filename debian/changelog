@@ -1,3 +1,51 @@
+truenas-proxmox-plugin (2.1.25~beta13) unstable; urgency=medium
+
+  * Orphan vzdump clone sweep. An interrupted vzdump (node reboot,
+    quorum loss) leaves an ephemeral vzdump-* clone dataset on
+    TrueNAS together with its iSCSI extent and target mapping. The
+    2.1.25~beta11 self-heal covers the case where the parent @vzdump
+    snapshot is still present and the guest is backed up again. When
+    the snapshot is already gone, or the guest is never backed up
+    again, the clone stayed forever and `zfs destroy` on it returned
+    "dataset is busy". status() now runs a sweep, at most once per
+    minute per storage, that finds vzdump-* datasets under the
+    storage's dataset, checks each name against the plugin's own
+    clone-name hash (a dataset the plugin did not create can never
+    match), skips clones younger than tn_sweep_orphan_min_age_s and
+    clones whose parent snapshot still exists, and removes the rest
+    (target mapping, extent, multipath map, dataset). A TrueNAS query
+    failure aborts the sweep without deleting anything. Two new
+    storage options: tn_cleanup_orphan_vzdump_clones (boolean,
+    default 1) and tn_sweep_orphan_min_age_s (integer, 60-86400,
+    default 900). Fixes #164.
+
+  * install.sh: the Debian package is now the primary install path
+    for single-node, cluster-wide and retry flows. The installer used
+    to copy only TrueNASPlugin.pm to cluster nodes; releases from
+    2.1.21 on need the broker, its systemd unit and the package's
+    dependencies, so every storage call failed on a node installed
+    that way. Release packages are verified against SHA256SUMS before
+    install, and the installer refuses to place a module that needs
+    the broker on a node without the broker unit. Fixes #133, and the
+    cluster-install part of #168.
+
+  * install.sh: the remote cluster rollback now applies the same
+    broker check. With a raw .pm backup it previously copied a
+    broker-era module to every remote node and reported success. It
+    now skips a node without the broker unit, reports the error and
+    counts the node as failed. Package rollbacks are unchanged.
+
+  * Documentation: removed the tn_api_key_file and tn_transport
+    options from the best-practices pages (neither exists; the
+    transport option is tn_transport_mode), added a Proxmox resource
+    pools section to the multi-tenancy page, and dropped "SCALE" from
+    the product name throughout. Part of #168.
+
+  * tools/test-vmstate-rollback.sh: new regression test for a
+    snapshot with memory state followed by a rollback.
+
+ -- Bill O'Hanlon <bill.ohanlon@truenas.com>  Mon, 14 Dec 2026 08:40:00 -0500
+
 truenas-proxmox-plugin (2.1.25~beta12) unstable; urgency=medium
 
   * free_image: detached workers (the _spawn_detached_dataset_delete
