@@ -36,7 +36,7 @@ use Digest::SHA qw(sha1 sha1_hex);
 use MIME::Base64 qw(encode_base64);
 use JSON::PP;
 use Socket;
-use Time::HiRes qw(time);
+use Time::HiRes qw(time clock_gettime CLOCK_MONOTONIC);
 use TrueNAS::SCRAM qw(scram_split_api_key scram_client_first scram_process_server_first
                       scram_client_final scram_verify_server_final);
 
@@ -61,6 +61,23 @@ my $WS_PATH = '/api/current';
 # cache window. Round-trip cost drops from "every call" to "at most
 # one per LIVENESS_CACHE_SECS per pool entry".
 my $LIVENESS_CACHE_SECS = 60;
+
+# TrueNAS closes an API WebSocket that has carried no client traffic for
+# 60 s, and sends no ping of its own first. Without client traffic every
+# pooled connection on a quiet node is closed between calls, so the next
+# call fails the liveness probe and logs in again -- once per worker, per
+# TrueNAS system, per node (#170). Each worker therefore sends a WebSocket
+# ping on any pooled connection that has seen no traffic from us for
+# KEEPALIVE_IDLE_SECS. The interval leaves room for two missed rounds
+# before the 60 s close. KEEPALIVE_TICK_SECS is how often a worker with
+# nothing else to do wakes up to check.
+#
+# A ping is not "use": it leaves last_used alone, so reap_idle() still
+# closes a connection nobody has called through for IDLE_REAP_SECS, and it
+# leaves last_liveness_ok alone, so the authenticated auth.me probe still
+# runs on the next real call.
+my $KEEPALIVE_IDLE_SECS = 20;
+my $KEEPALIVE_TICK_SECS = 10;
 
 # Prefork worker count. Each worker holds one upstream WS (auth'd once) and
 # accepts on the shared listen fd; the kernel load-balances accept() across
@@ -627,6 +644,21 @@ sub ws_send_text {
     $sock->syswrite($hdr . $mask_key . xor_mask($text, $mask_key));
 }
 
+# Client ping: FIN=1, opcode 0x9, masked, empty payload. Returns true when
+# the whole frame was handed to the socket. The pong is not read here;
+# ws_recv_text() discards pongs while reading the next RPC reply.
+sub ws_ping_frame {
+    my $mask_key = join '', map { chr(int(rand(256))) } 1..4;
+    return pack('C C', 0x89, 0x80) . $mask_key;
+}
+
+sub ws_send_ping {
+    my ($sock) = @_;
+    my $frame = ws_ping_frame();
+    my $n = $sock->syswrite($frame);
+    return (defined($n) && $n == length($frame)) ? 1 : 0;
+}
+
 sub ws_recv_text {
     my ($sock) = @_;
     my $message = '';
@@ -689,8 +721,18 @@ sub ws_rpc {
     return undef;
 }
 
+# Every pool timestamp (last_used, last_liveness_ok, last_ping) and every
+# interval in the worker loop is measured on the monotonic clock. With the
+# wall clock, a backward step (NTP correction, VM resume, an operator's
+# `date -s`) left stamps in the future: "now - last_liveness_ok" went
+# negative, so the liveness probe was skipped and keepalive pings were
+# withheld until the wall clock caught up -- up to the size of the step --
+# and a worker holding a dead connection failed every call for that long.
+sub mono_now { return clock_gettime(CLOCK_MONOTONIC); }
+
 # ---------------- per-(host,key) connection pool ----------------
-my %POOL;       # scfg_key -> { conn => $ws_conn, last_used => $epoch }
+my %POOL;       # scfg_key -> { conn => $ws_conn, last_used => $epoch,
+                #               last_liveness_ok => $epoch, last_ping => $epoch }
 
 sub scfg_key {
     my ($scfg) = @_;
@@ -730,7 +772,7 @@ sub get_or_open_ws {
         # 30-day expiry is still detected within LIVENESS_CACHE_SECS of
         # the next call, and the round-trip cost drops to near-zero on
         # healthy connections. See issue #98 for the full write-up.
-        my $now = time();
+        my $now = mono_now();
         my $last_ok = $entry->{last_liveness_ok} // 0;
         if ($now - $last_ok < $LIVENESS_CACHE_SECS) {
             $entry->{last_used} = $now;
@@ -777,7 +819,7 @@ sub get_or_open_ws {
         delete $POOL{$sk};
     }
     my $conn = ws_open($scfg);
-    my $now = time();
+    my $now = mono_now();
     # ws_open() ran auth.login_with_api_key against TN successfully to
     # get here, so the session is definitionally authenticated as of
     # `now`. Stamp last_liveness_ok so the first N calls (within
@@ -788,12 +830,46 @@ sub get_or_open_ws {
 }
 
 sub reap_idle {
-    my $now = time();
+    my $now = mono_now();
     for my $sk (keys %POOL) {
         my $e = $POOL{$sk};
         next unless $e && $e->{conn};
         if ($now - $e->{last_used} > $IDLE_REAP_SECS) {
             linfo("reaping idle WS for $sk");
+            eval { $e->{conn}->{sock}->close(); };
+            delete $POOL{$sk};
+        }
+    }
+}
+
+# True when a pool entry has gone KEEPALIVE_IDLE_SECS without traffic from
+# us. "Traffic" is the later of the last call through the entry and the
+# last ping sent on it.
+sub _keepalive_due {
+    my ($entry, $now) = @_;
+    my $last = $entry->{last_used} // 0;
+    my $ping = $entry->{last_ping} // 0;
+    $last = $ping if $ping > $last;
+    return ($now - $last >= $KEEPALIVE_IDLE_SECS) ? 1 : 0;
+}
+
+# Ping every pooled connection that is due. A connection we cannot write
+# to is closed and dropped, so the next call opens a new one straight away
+# and does not spend a liveness probe finding out.
+sub keepalive_pool {
+    my $now = mono_now();
+    for my $sk (keys %POOL) {
+        my $e = $POOL{$sk};
+        next unless $e && $e->{conn} && $e->{conn}->{sock};
+        next unless _keepalive_due($e, $now);
+        my $sent = eval { ws_send_ping($e->{conn}->{sock}) };
+        if ($sent) {
+            $e->{last_ping} = $now;
+            ldebug("keepalive ping sent for $sk");
+        } else {
+            my $why = $@ ? "error: $@" : "short or failed write";
+            $why =~ s/\s+\z//;
+            linfo("keepalive ping failed for $sk -- dropping pooled WS ($why)");
             eval { $e->{conn}->{sock}->close(); };
             delete $POOL{$sk};
         }
@@ -934,6 +1010,14 @@ sub handle_request {
     }
     if (!$result_obj) {
         lwarn("no response from upstream (sk=$sk method=$method)");
+        # No matched reply: the socket hit EOF, timed out, or the reply
+        # stream no longer lines up with our request ids. In every case
+        # the connection cannot be trusted for the next call, so drop it
+        # and let that call open a new one. Keeping it meant a worker
+        # failed every call until the liveness cache expired.
+        if (my $e = delete $POOL{$sk}) {
+            eval { $e->{conn}->{sock}->close(); };
+        }
         my $msg = encode_json({ error => "broker: no response from upstream" });
         $client->syswrite("$msg\n");
         return;
@@ -1014,9 +1098,9 @@ sub spawn_worker {
 sub worker_loop {
     my ($srv) = @_;
     my $sel = IO::Select->new($srv);
-    my $last_reap = time();
+    my $last_reap = mono_now();
     while (1) {
-        my @ready = $sel->can_read(60);
+        my @ready = $sel->can_read($KEEPALIVE_TICK_SECS);
         for my $fh (@ready) {
             if ($fh == $srv) {
                 my $c = $srv->accept();
@@ -1026,9 +1110,10 @@ sub worker_loop {
                 eval { $c->close(); };
             }
         }
-        if (time() - $last_reap > 60) {
+        keepalive_pool();
+        if (mono_now() - $last_reap > 60) {
             reap_idle();
-            $last_reap = time();
+            $last_reap = mono_now();
         }
     }
 }
