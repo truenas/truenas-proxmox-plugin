@@ -147,6 +147,28 @@ sub _cache_host_key {
     return $scfg->{tn_api_host} || $scfg->{storeid} || 'unknown';
 }
 
+# Seconds since a wall-clock stamp, for "has this cache / throttle expired"
+# checks. A stamp that is missing, or that lies in the future, counts as
+# infinitely old.
+#
+# A future stamp means the system clock was stepped back after the stamp
+# was taken (an operator's `date -s`, a VM resumed from pause, a wrong RTC
+# corrected at boot). Plain "time() - stamp" then goes negative, which is
+# still "less than the TTL", so the cache or throttle would not expire
+# until the wall clock caught up with the stamp -- as long as the step was
+# large. Treating a future stamp as expired makes the worst case one
+# redundant refresh.
+#
+# Only for checks where "expired" is the safe answer. A grace period that
+# guards a destructive action must not use this; it restamps instead.
+my $AGE_EXPIRED = 2**31;
+sub _age_s {
+    my ($stamp, $now) = @_;
+    $now //= time();
+    return $AGE_EXPIRED if !defined($stamp) || $stamp > $now;
+    return $now - $stamp;
+}
+
 sub _get_cached {
     my ($storage_id, $method, $ttl_s) = @_;
     my $key = _cache_key($storage_id, $method);
@@ -154,7 +176,7 @@ sub _get_cached {
     return unless $entry;
 
     my $ttl = defined($ttl_s) ? $ttl_s : $CACHE_TTL;
-    return unless (time() - $entry->{timestamp}) < $ttl;
+    return unless _age_s($entry->{timestamp}) < $ttl;
     return $entry->{data};
 }
 
@@ -4321,8 +4343,8 @@ sub _preflight_check_alloc {
     # gate. /run is tmpfs, so a reboot clears the stamps automatically.
     my $stamp_file = _preflight_stamp_path($api_host_key);
     my $stamp_mtime = (stat($stamp_file))[9];
-    my $shared_age = defined $stamp_mtime ? time() - $stamp_mtime : undef;
-    my $inproc_age = time() - ($_preflight_last_ok{$api_host_key} // 0);
+    my $shared_age = defined $stamp_mtime ? _age_s($stamp_mtime) : undef;
+    my $inproc_age = _age_s($_preflight_last_ok{$api_host_key});
     my $age = defined $shared_age ? ($shared_age < $inproc_age ? $shared_age : $inproc_age) : $inproc_age;
     # TTL bumped 300 -> 3600 s after alpha14 TIMING data showed cache
     # expiring between test bursts (test framework's ~5 min inter-burst
@@ -4925,7 +4947,7 @@ sub _floor_reconcile_wwids {
     my $stamp = "$RECONCILE_STAMP_DIR/reconcile-$safe";
     my $now   = time();
     if (my $mt = (stat($stamp))[9]) {
-        return if ($now - $mt) < $FLOOR_RECONCILE_MIN_S;
+        return if _age_s($mt, $now) < $FLOOR_RECONCILE_MIN_S;
     }
 
     # Snapshot of local state FIRST: if the array query fails below, we
@@ -4999,6 +5021,15 @@ sub _floor_reconcile_wwids {
             _log($scfg, 2, 'debug', "[TrueNAS] floor reconcile: stamped new orphan $w (grace ${grace}s)");
             next;
         }
+        if ($omt > $now) {
+            # Clock stepped back since this orphan was first seen. The
+            # grace period guards a teardown, so do not treat the stamp as
+            # expired: start the grace period again from now.
+            if (open my $fh, '>', $ostamp) { print $fh $now; close $fh; }
+            utime($now, $now, $ostamp);
+            _log($scfg, 2, 'debug', "[TrueNAS] floor reconcile: orphan $w stamp is in the future, restarting grace (${grace}s)");
+            next;
+        }
         my $age = $now - $omt;
         if ($age < $grace) {
             _log($scfg, 2, 'debug', "[TrueNAS] floor reconcile: orphan $w still within grace (${age}s < ${grace}s)");
@@ -5039,7 +5070,7 @@ sub _sweep_orphan_vzdump_clones {
     my $stamp = "$RECONCILE_STAMP_DIR/vzdump-sweep-$safe";
     my $now   = time();
     if (my $mt = (stat($stamp))[9]) {
-        return if ($now - $mt) < $ORPHAN_SWEEP_MIN_S;
+        return if _age_s($mt, $now) < $ORPHAN_SWEEP_MIN_S;
     }
 
     my $min_age = $scfg->{tn_sweep_orphan_min_age_s} // 900;
@@ -6256,9 +6287,9 @@ sub _nvme_portal_keys {
     # per nameserver, which is worse than the connect this code refuses to make
     # here. DNS failure is also correlated with the outage being diagnosed. So
     # the hot path answers from the memo or not at all.
-    return \@keys if !$may_resolve && (!$entry || ($now - $entry->{t}) >= $ttl);
+    return \@keys if !$may_resolve && (!$entry || _age_s($entry->{t}, $now) >= $ttl);
 
-    if (!$entry || ($now - $entry->{t}) >= $ttl) {
+    if (!$entry || _age_s($entry->{t}, $now) >= $ttl) {
         my @addrs;
         my ($err, @res) = Socket::getaddrinfo($host, undef,
             { socktype => Socket::SOCK_STREAM() });
@@ -6284,7 +6315,7 @@ sub _nvme_portal_keys {
         my $failing_since = @addrs ? undef
             : ($entry && $entry->{failing_since} ? $entry->{failing_since} : $now);
         my $keep_stale = defined($failing_since)
-            && ($now - $failing_since) < NVME_HOST_ADDR_TTL_S;
+            && _age_s($failing_since, $now) < NVME_HOST_ADDR_TTL_S;
         $entry = $_nvme_host_addr_cache{lc $host} =
             { t => $now,
               addrs => (@addrs ? \@addrs
@@ -6537,7 +6568,7 @@ sub _nvme_connect {
         # path does not resolve, so a portal configured by name always lands in
         # @unknown here - warning on that alone would cry wolf on every VM start
         # of a perfectly healthy storage.
-        my $level = (($now - $last_log) >= NVME_DEGRADED_LOG_S
+        my $level = ((_age_s($last_log, $now) >= NVME_DEGRADED_LOG_S)
                      && (@missing || @recovering)) ? 0 : 2;
         $_nvme_degraded_last_log{$logkey} = $now if $level == 0;
         _log($scfg, $level, $level == 0 ? 'warning' : 'debug',
@@ -6570,7 +6601,7 @@ sub _nvme_connect {
         # Bypassed only on the hot path, where this call decides whether a VM
         # gets its disk. In repair mode it always applies.
         if ($repair
-            && defined($last_fail) && ($now - $last_fail) < NVME_PORTAL_BACKOFF_S) {
+            && defined($last_fail) && _age_s($last_fail, $now) < NVME_PORTAL_BACKOFF_S) {
             _log($scfg, 2, 'debug', "[TrueNAS] nvme_connect: portal $portal in backoff ("
                 . ($now - $last_fail) . 's of ' . NVME_PORTAL_BACKOFF_S . 's), skipping');
             next;
@@ -8060,7 +8091,7 @@ sub _nvme_sync_portals {
     }
 
     my $sid = _cache_host_key($scfg);
-    if (time() - ($_portal_sync_last_ok{$sid} // 0) < $CACHE_TTL) {
+    if (_age_s($_portal_sync_last_ok{$sid}) < $CACHE_TTL) {
         _log($scfg, 2, 'debug', "[TrueNAS] nvme_sync_portals: skipping (recently synced "
             . (time() - $_portal_sync_last_ok{$sid}) . "s ago)");
         return;
@@ -10719,10 +10750,18 @@ sub _status_probe_backoff {
 # same fact status() writes.
 sub _api_recently_down {
     my ($scfg) = @_;
-    return undef if _status_probe_backoff($scfg) <= 0;
+    my $backoff = _status_probe_backoff($scfg);
+    return undef if $backoff <= 0;
     my $down_until = $_status_api_down{_cache_host_key($scfg)};
     return undef if !defined($down_until);
     my $left = $down_until - time();
+    # The marker is only ever set to now + backoff. More than that left
+    # means the clock stepped back after it was set; honouring it would
+    # hold the storage "down" for the size of the step.
+    if ($left > $backoff) {
+        delete $_status_api_down{_cache_host_key($scfg)};
+        return undef;
+    }
     return $left > 0 ? $left : undef;
 }
 
@@ -10758,6 +10797,13 @@ sub _log_api_down_note {
 # Test-only escape hatch: control the throttle state without a symbolic
 # reference into this lexical hash.
 sub _reset_api_down_throttle { %_api_down_log_last = (); }
+
+# Test-only: plant the "API down until" marker that status() sets on a
+# connectivity failure.
+sub _seed_api_down_marker {
+    my ($scfg, $down_until) = @_;
+    $_status_api_down{_cache_host_key($scfg)} = $down_until;
+}
 
 sub _seed_api_down_throttle {
     my ($scfg, $tag, $storeid, $ago_s) = @_;
@@ -10930,7 +10976,7 @@ sub _ensure_target_visible {
     # Throttle: skip entire preflight on activate_storage path if recently verified
     my $target_visible_key = _cache_host_key($scfg) . ':' . ($iqn // 'unknown-target');
     if ($opts{skip_discovery_probe}) {
-        if (time() - ($_target_visible_last_ok{$target_visible_key} // 0) < $TARGET_VISIBLE_SKIP_TTL_S) {
+        if (_age_s($_target_visible_last_ok{$target_visible_key}) < $TARGET_VISIBLE_SKIP_TTL_S) {
             _log($scfg, 2, 'debug', "[TrueNAS] Pre-flight: target $iqn recently verified (" . int(time() - ($_target_visible_last_ok{$target_visible_key} // 0)) . "s ago), skipping");
             return 1;
         }
