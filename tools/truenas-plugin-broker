@@ -62,6 +62,15 @@ my $WS_PATH = '/api/current';
 # one per LIVENESS_CACHE_SECS per pool entry".
 my $LIVENESS_CACHE_SECS = 60;
 
+# TrueNAS closes a WebSocket that carries no traffic for 60 s. On a quiet
+# node a pool entry is reused only every couple of minutes (pvestatd status
+# cycle), so without a keepalive almost every call found the socket closed,
+# failed the liveness probe and paid a full re-login -- per worker, per node.
+# Send a WebSocket ping on every pooled connection that has been idle this
+# long. reap_idle() still closes entries unused for IDLE_REAP_SECS, because
+# pings do not touch last_used.
+my $KEEPALIVE_SECS = 25;
+
 # Prefork worker count. Each worker holds one upstream WS (auth'd once) and
 # accepts on the shared listen fd; the kernel load-balances accept() across
 # them. Under 3-node cluster test load a single-threaded broker serialized
@@ -627,6 +636,14 @@ sub ws_send_text {
     $sock->syswrite($hdr . $mask_key . xor_mask($text, $mask_key));
 }
 
+# Masked, zero-length ping frame (FIN=1, opcode=0x9). The pong reply is
+# skipped by ws_recv_text() on the next RPC read.
+sub ws_send_ping {
+    my ($sock) = @_;
+    my $mask_key = join '', map { chr(int(rand(256))) } 1..4;
+    return $sock->syswrite(pack('C C', 0x89, 0x80) . $mask_key);
+}
+
 sub ws_recv_text {
     my ($sock) = @_;
     my $message = '';
@@ -794,6 +811,34 @@ sub reap_idle {
         next unless $e && $e->{conn};
         if ($now - $e->{last_used} > $IDLE_REAP_SECS) {
             linfo("reaping idle WS for $sk");
+            eval { $e->{conn}->{sock}->close(); };
+            delete $POOL{$sk};
+        }
+    }
+}
+
+# A pool entry is due a keepalive ping once it has been quiet -- no RPC and
+# no earlier ping -- for at least $KEEPALIVE_SECS. Factored out so
+# t/scram/07-keepalive.t can exercise the timing rule without reaching into
+# the pool's lexical state (same approach as _liveness_probe_passed, #161).
+sub _keepalive_due {
+    my ($entry, $now) = @_;
+    return 0 unless ref($entry) eq 'HASH' && $entry->{conn} && $entry->{conn}->{sock};
+    my $last = $entry->{last_keepalive} // 0;
+    $last = $entry->{last_used} if ($entry->{last_used} // 0) > $last;
+    return ($now - $last >= $KEEPALIVE_SECS) ? 1 : 0;
+}
+
+sub keepalive_idle {
+    my $now = time();
+    for my $sk (keys %POOL) {
+        my $e = $POOL{$sk};
+        next unless _keepalive_due($e, $now);
+        if (eval { ws_send_ping($e->{conn}->{sock}) }) {
+            $e->{last_keepalive} = $now;
+            ldebug("keepalive ping sent for $sk");
+        } else {
+            linfo("keepalive ping failed for $sk -- dropping pooled WS");
             eval { $e->{conn}->{sock}->close(); };
             delete $POOL{$sk};
         }
@@ -1016,7 +1061,7 @@ sub worker_loop {
     my $sel = IO::Select->new($srv);
     my $last_reap = time();
     while (1) {
-        my @ready = $sel->can_read(60);
+        my @ready = $sel->can_read($KEEPALIVE_SECS);
         for my $fh (@ready) {
             if ($fh == $srv) {
                 my $c = $srv->accept();
@@ -1026,6 +1071,7 @@ sub worker_loop {
                 eval { $c->close(); };
             }
         }
+        keepalive_idle();
         if (time() - $last_reap > 60) {
             reap_idle();
             $last_reap = time();
