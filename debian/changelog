@@ -1,3 +1,42 @@
+truenas-proxmox-plugin (2.1.25~beta14) unstable; urgency=medium
+
+  * broker: keepalive for pooled WebSockets. TrueNAS closes an API
+    WebSocket that has carried no client traffic for 60 s. The broker
+    sent nothing on an idle pooled connection, so on a quiet node the
+    connection was closed between calls, the liveness probe failed on
+    the next call, and the worker logged in again -- once per worker,
+    per TrueNAS system, per node. At tens of nodes the resulting login
+    stream saturates the TrueNAS middleware. Each worker now sends a
+    WebSocket ping on any pooled connection that has had no traffic
+    from it for 20 s. A ping does not count as use: connections nobody
+    calls through are still closed after 600 s, and the authenticated
+    session check still runs on the next real call. Fixes #170.
+
+  * broker: pool timestamps and worker intervals use the monotonic
+    clock. With the wall clock, a backward clock step left the "last
+    verified" stamp in the future, the liveness probe was skipped
+    until the clock caught up, and a worker holding a dead connection
+    failed every call for the size of the step.
+
+  * broker: a call that gets no matched reply from TrueNAS now closes
+    and drops the pooled connection, so the next call opens a new one.
+    Previously the dead connection was kept and the following calls on
+    that worker failed the same way.
+
+  * plugin: caches and throttles expire correctly after a backward
+    clock step. A stamp in the future is now treated as expired for
+    the API result cache, the pool pre-flight cache, the
+    target-visibility pre-flight, NVMe portal sync, the NVMe address
+    memo and dead-portal backoff, and the sweep rate limits. The grace
+    period before a stale multipath device is torn down restarts
+    instead, and an "API down" marker further ahead than its backoff
+    is discarded.
+
+  * New tests: t/scram/07-keepalive.t, t/nvme/23-clock-step-back.t,
+    and the live t/rate-limit/15-idle-keepalive.t.
+
+ -- Bill O'Hanlon <bill.ohanlon@truenas.com>  Tue, 15 Dec 2026 10:15:00 -0500
+
 truenas-proxmox-plugin (2.1.25~beta13) unstable; urgency=medium
 
   * Orphan vzdump clone sweep. An interrupted vzdump (node reboot,
