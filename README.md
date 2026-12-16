@@ -165,24 +165,6 @@ The installer provides:
 
 For expanded installation instructions, see the [Installation Guide](wiki/Installation.md).
 
-**Alternative: Manual Plugin File Installation**
-
-If you prefer manual plugin file installation:
-
-```bash
-# Download the plugin
-wget https://raw.githubusercontent.com/truenas/truenas-proxmox-plugin/main/TrueNASPlugin.pm
-
-# Copy to plugin directory
-cp TrueNASPlugin.pm /usr/share/perl5/PVE/Storage/Custom/
-
-# Set permissions
-chmod 644 /usr/share/perl5/PVE/Storage/Custom/TrueNASPlugin.pm
-
-# Restart Proxmox services
-systemctl restart pvedaemon pveproxy
-```
-
 ### Configuration
 
 #### Configure Storage

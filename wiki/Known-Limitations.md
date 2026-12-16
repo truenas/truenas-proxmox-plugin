@@ -4,16 +4,15 @@ Important limitations, restrictions, and workarounds for the TrueNAS Proxmox VE 
 
 ## Table of Contents
 
-- [Critical Workflow Limitations](#critical-workflow-limitations)
-  - [VM deletion (`qm destroy`)](#vm-deletion-qm-destroy)
 - [Storage Feature Limitations](#storage-feature-limitations)
-  - [Where the plugin's `clone_image()` is invoked](#where-the-plugins-clone_image-is-invoked)
+  - [Only linked clones are instant](#only-linked-clones-are-instant)
   - [No Volume Shrinking](#no-volume-shrinking)
   - [Resize Headroom Limit](#resize-headroom-limit)
 - [Content Type Limitations](#content-type-limitations)
   - [Supported content types](#supported-content-types)
   - [Not supported (and probably shouldn't be, in this plugin)](#not-supported-and-probably-shouldnt-be-in-this-plugin)
 - [Snapshot Limitations](#snapshot-limitations)
+  - [Rollback only to the most recent snapshot](#rollback-only-to-the-most-recent-snapshot)
   - [vzdump captures live state, not snapshot history](#vzdump-captures-live-state-not-snapshot-history)
 - [Live Migration Limitations](#live-migration-limitations)
   - [Requires Shared Storage](#requires-shared-storage)
@@ -21,62 +20,41 @@ Important limitations, restrictions, and workarounds for the TrueNAS Proxmox VE 
 - [TrueNAS Specific Limitations](#truenas-specific-limitations)
   - [nvmet-tcp missing .get_mdts → large-transfer I/O errors](#nvmet-tcp-missing-get_mdts--large-transfer-io-errors)
   - [TrueNAS HA + NVMe/TCP needs tn_nvme_manage_ports 0](#truenas-ha--nvmetcp-needs-tn_nvme_manage_ports-0)
-  - [API Rate Limits](#api-rate-limits)
-  - [WebSocket Connection Stability](#websocket-connection-stability)
-  - [Version Compatibility](#version-compatibility)
+  - [TrueNAS login rate limit](#truenas-login-rate-limit)
+  - [Idle API connections are closed after 60 seconds](#idle-api-connections-are-closed-after-60-seconds)
+  - [TrueNAS version](#truenas-version)
 - [Proxmox Specific Limitations](#proxmox-specific-limitations)
   - [Proxmox Version Requirements](#proxmox-version-requirements)
-  - [Custom Storage Plugin Directory](#custom-storage-plugin-directory)
+  - ["Older storage API" warning after a Proxmox upgrade](#older-storage-api-warning-after-a-proxmox-upgrade)
+  - [Not in the Proxmox repositories](#not-in-the-proxmox-repositories)
 - [Network Limitations](#network-limitations)
   - [No NFS/CIFS Support](#no-nfscifs-support)
   - [IPv6 Considerations](#ipv6-considerations)
 - [Security Limitations](#security-limitations)
-  - [No Mutual CHAP](#no-mutual-chap)
+  - [No Mutual CHAP (iSCSI)](#no-mutual-chap-iscsi)
   - [API Key Storage](#api-key-storage)
   - [No SCSI persistent reservations for HA fencing](#no-scsi-persistent-reservations-for-ha-fencing)
   - [`rename_volume` not implemented](#rename_volume-not-implemented)
 - [Performance Limitations](#performance-limitations)
-  - [Clone Performance](#clone-performance)
+  - [Full Clone Performance](#full-clone-performance)
   - [Snapshot Overhead](#snapshot-overhead)
   - [Network-Bound Performance](#network-bound-performance)
   - [Multipath Read Performance Limitation](#multipath-read-performance-limitation)
 - [Platform Limitations](#platform-limitations)
-  - [Linux/Proxmox Only](#linuxproxmox-only)
+  - [Proxmox VE Only](#proxmox-ve-only)
   - [ZFS Dependency](#zfs-dependency)
 - [Operational Limitations](#operational-limitations)
-  - [No Bulk Deletion](#no-bulk-deletion)
-  - [Configuration Changes Require Restart](#configuration-changes-require-restart)
   - [No Storage Overcommit Protection](#no-storage-overcommit-protection)
 - [Workarounds Summary](#workarounds-summary)
 
 ---
 
-## Critical Workflow Limitations
-
-### VM deletion (`qm destroy`)
-
-**Works correctly.** `qm destroy VMID --purge` cleans the Proxmox-side
-config *and* calls the plugin's `free_image()` for every disk the VM
-owned, which removes the zvol, the iSCSI extent, and the target-extent
-mapping on TrueNAS. The same path runs when you delete the VM from
-the web UI — both go through `PVE::QemuServer::destroy_vm` →
-`foreach_volume_full` → `path()` → `remove_owned_drive` → `free_image()`.
-
-Earlier plugin releases (pre-2.1.23~beta8) had a bug where `path()`
-could hang 60 seconds and abort the destroy loop before `free_image`
-ran, leaking state when the destroy ran on a node that had never
-activated the disk locally (cross-node destroy of an orphan, destroy
-after a leaked config-migrate, destroy on a node with the iSCSI
-session down). That is tracked as #88 and is fixed in beta8:
-`path()` now returns a deterministic by-path string when the device
-is not locally attached, so the destroy loop never hangs. If you are
-running pre-beta8 and see orphan zvols on TrueNAS after
-`qm destroy` on a node where the disk was never activated, upgrade
-to beta8 or later.
-
 ## Storage Feature Limitations
 
-### Where the plugin's `clone_image()` is invoked
+### Only linked clones are instant
+
+**Limitation**: Only linked clones from a template are instant. Full
+clones and cross-storage moves copy every block over the network.
 
 The plugin exposes `clone_image()`, which performs an instant ZFS
 clone on TrueNAS via `pool.snapshot.clone` — no data copy, metadata
@@ -94,7 +72,7 @@ Full clones (`qm clone --full`) and cross-storage disk moves
 mechanisms, not through our `clone_image()`. For cross-storage
 *moves*, prefer `pvesm export | pvesm import` or
 `qm migrate … --targetstorage`, which route through the plugin's
-`volume_export`/`volume_import` methods (as of 2.1.23~beta8+).
+`volume_export`/`volume_import` methods.
 
 ### No Volume Shrinking
 
@@ -196,6 +174,27 @@ pbs: pbs
 
 ## Snapshot Limitations
 
+### Rollback only to the most recent snapshot
+
+**Limitation**: `qm rollback` and `pct rollback` only work for the
+newest snapshot of a guest. Rolling back to an older one fails with
+`can't rollback, '<name>' is not most recent snapshot`.
+
+**Explanation**: ZFS snapshots of a zvol form a linear chain, and a
+`zfs rollback` to an older snapshot destroys every snapshot taken after
+it. The plugin refuses that, the same way Proxmox's built-in ZFS
+storage does, so a rollback never deletes newer snapshots behind your
+back.
+
+**Workaround**: delete the newer snapshots first, then roll back. To
+keep them, make a linked or full clone from the older snapshot and use
+that.
+
+This also applies to snapshots taken on the TrueNAS side (periodic
+snapshot tasks) on the plugin's dataset: they count as newer snapshots
+of the same zvol. See
+[Best Practices](Best-Practices.md#snapshot-coexistence-with-truenas-auto-snapshots).
+
 ### vzdump captures live state, not snapshot history
 
 `vzdump` (and PBS backup) always captures the **current** VM disk
@@ -210,9 +209,7 @@ same as any other block-based storage plugin.
   `--mode snapshot`. For running VMs in snapshot mode, the plugin's
   `volume_snapshot` is called to create an ephemeral ZFS snapshot and
   `_expose_snapshot_device` publishes a clone-of-snapshot as a device
-  the backup can read, then both are torn down after. Verified on
-  the storage-plugin-validation suite 2026-10 against both iSCSI and
-  NVMe/TCP, into PBS.
+  the backup can read, then both are torn down after.
 - Restoring a backup produces a VM with the **disk contents as of
   backup time**. It does NOT recreate the chain of ZFS snapshots that
   existed on TrueNAS at backup time.
@@ -397,80 +394,102 @@ bootstrap the TrueNAS side.
 bug. The workaround stays as long as the HA `map_attrs()` dict
 only accepts the VIP.
 
-### API Rate Limits
+### TrueNAS login rate limit
 
-**Limitation**: TrueNAS limits API requests to 20 calls per 60 seconds
+**Limitation**: TrueNAS limits API-key logins to 20 per 60 seconds per
+source IP address. A client that exceeds it is refused further logins
+for a cooldown period.
 
-**Impact**:
-- Exceeding limit triggers 10-minute cooldown
-- Bulk operations (creating many VMs) may hit limit
+The limit is on **logins**, not on API calls in general. In normal
+operation the plugin does not come near it: all Proxmox processes on a
+node talk to TrueNAS through the `truenas-plugin-broker` service, which
+holds a small pool of authenticated connections and reuses them.
 
-**Plugin Mitigation**:
-- Automatic retry with exponential backoff
-- Bulk operations batching (when `enable_bulk_operations=1`)
-- Connection caching and reuse
+**When you can still hit it**:
+- The broker is not running. The plugin then refuses to talk to
+  TrueNAS at all and says so (`broker socket missing`), because logging
+  in from every Proxmox process would trip the limit within seconds.
+  Install from the package, not by copying the module, and check
+  `systemctl status truenas-plugin-broker`.
+- Many nodes behind one NAT address share a single source IP from
+  TrueNAS's point of view, and share the limit.
+- On 2.1.24 and earlier, idle connections expired between calls (next
+  section), so quiet nodes logged in far more often than they needed
+  to.
 
-**User Mitigation**:
-```ini
-# Increase retry tolerance
-tn_api_retry_max 5
-tn_api_retry_delay 2
+**Recovery**: wait for the cooldown to end; the plugin reconnects on
+its own. On TrueNAS, `/var/log/middlewared.log` shows the refused
+logins.
 
-# Enable bulk operations
-tn_enable_bulk_operations 1
-```
+### Idle API connections are closed after 60 seconds
 
-**Manual Recovery**:
-```bash
-# If rate limited, wait 10 minutes
-# Check TrueNAS logs:
-tail -f /var/log/middlewared.log | grep rate
-```
+**Affected:** plugin 2.1.24 and earlier. Fixed in 2.1.25.
 
-### WebSocket Connection Stability
+TrueNAS closes an API WebSocket that has carried no client traffic for
+60 seconds. On 2.1.24 and earlier the broker sent nothing on an idle
+connection, so on a quiet node the connection was closed between
+calls and nearly every call logged in again. On a small cluster this
+is invisible. With tens of nodes pointed at one TrueNAS, the constant
+logins load the TrueNAS middleware and slow every API call
+([#170](https://github.com/truenas/truenas-proxmox-plugin/issues/170)).
 
-**Limitation**: WebSocket connections may be unstable in some network environments
+From 2.1.25 the broker sends a WebSocket ping on idle connections and
+keeps them open. There is nothing to configure.
 
-**Symptoms**:
-- Random connection drops
-- "WebSocket closed unexpectedly" errors
-- Increased latency
+### TrueNAS version
 
-**Mitigation**:
-- Ensure reliable network path (avoid flaky links, check MTU consistency)
-- Use TLS (`api_scheme wss`) and valid certificates
-- Increase retry settings: `tn_api_retry_max`, `tn_api_retry_delay`
-- Verify firewall allows TCP 443 from all Proxmox nodes
+**Limitation**: TrueNAS 25.10 or later is required. The plugin talks
+to TrueNAS only through the WebSocket JSON-RPC API; the older REST API
+is not supported. NVMe/TCP also needs 25.10 or later.
 
 ## Proxmox Specific Limitations
 
 ### Proxmox Version Requirements
 
-**Limitation**: Some features require specific Proxmox VE versions
+**Limitation**: Proxmox VE 8.x or later is required; 9.x is
+recommended.
 
-**Feature Requirements**:
-- **Basic functionality**: Proxmox VE 8.x+
-- **Volume snapshot chains**: Proxmox VE 9.x+
-- **Optimal storage plugin API**: Proxmox VE 8.2+
+- The Add Storage dialog in the web UI only knows about the plugin's
+  fields on `pve-manager` 9.2.29 and later. On older versions, add the
+  storage with `pvesm add` or by editing `/etc/pve/storage.cfg`.
+- Proxmox's `snapshot-as-volume-chain` storage feature is not
+  supported. Snapshots are always ZFS snapshots on TrueNAS.
 
-**Recommendation**: Use Proxmox VE 8.2 or later (or Proxmox VE 9.x for volume chains)
+### "Older storage API" warning after a Proxmox upgrade
 
-### Custom Storage Plugin Directory
+**Symptom**: after upgrading Proxmox VE, every `pvesm` command prints
 
-**Limitation**: Plugin must be in `/usr/share/perl5/PVE/Storage/Custom/`
+```
+Plugin "PVE::Storage::Custom::TrueNASPlugin" is implementing an older storage API, an upgrade is recommended
+```
+
+**Explanation**: Proxmox raises its storage API version with most
+minor releases, and each plugin release declares the newest version it
+was tested against. When Proxmox moves ahead of the installed plugin,
+it prints this warning. The storage keeps working as long as the
+plugin's version is inside the range Proxmox still accepts, which
+covers several Proxmox releases.
+
+**Workaround**: none needed for function. Upgrade the plugin when a
+release that declares the new API version is available
+([#143](https://github.com/truenas/truenas-proxmox-plugin/issues/143)).
+
+### Not in the Proxmox repositories
+
+**Limitation**: The plugin is a third-party storage plugin. It is not
+shipped or updated by Proxmox.
 
 **Impact**:
-- Updates to Proxmox may require plugin reinstallation
-- Manual installation required (not in Proxmox repositories)
+- Install it from the TrueNAS APT repository or a release `.deb`, on
+  **every** node of a cluster. A node without it cannot use the
+  storage.
+- The APT repository carries stable releases only. Pre-releases are
+  installed from the release page.
+- Install the package, not just `TrueNASPlugin.pm`. The plugin needs
+  the `truenas-plugin-broker` service and its dependencies, which only
+  the package provides.
 
-**Mitigation**:
-```bash
-# Keep plugin source in safe location
-cp TrueNASPlugin.pm /root/truenas-plugin-backup/
-
-# Use installer for easy cluster-wide reinstall
-./install.sh  # Select "Install latest version (all cluster nodes)"
-```
+See the [Installation Guide](Installation.md).
 
 ## Network Limitations
 
@@ -490,35 +509,37 @@ cp TrueNASPlugin.pm /root/truenas-plugin-backup/
 # Use separate TrueNAS NFS/SMB shares for file-based storage
 # Example /etc/pve/storage.cfg:
 
-# iSCSI for VM disks
+# Block storage for VM disks and container root volumes
 truenasplugin: truenas-vms
-    content images
+    content images,rootdir
     # ... config ...
 
-# NFS for LXC/backups
+# NFS for ISO images, container templates and backups
 nfs: truenas-files
     server 192.168.1.100
     export /mnt/tank/nfs-share
-    content rootdir,vztmpl,backup
+    content iso,vztmpl,backup
 ```
 
 ### IPv6 Considerations
 
-**Limitation**: IPv6 requires specific configuration
+**Limitation**: IPv6 iSCSI portals work from 2.1.24, with two things
+to get right.
 
-**Required Settings**:
+**Portal format** — IPv6 addresses must be in brackets:
 ```ini
-tn_prefer_ipv4 0
-tn_ipv6_by_path 1  # not currently implemented, see Configuration.md#tn_ipv6_by_path
-tn_use_by_path 1
-```
-
-**Portal Format**:
-```ini
-# Must use brackets for IPv6 addresses
 tn_discovery_portal [2001:db8::100]:3260
 tn_portals [2001:db8::101]:3260,[2001:db8::102]:3260
 ```
+
+**Settings**:
+```ini
+tn_prefer_ipv4 0
+tn_use_by_path 1
+```
+
+`tn_ipv6_by_path` is accepted in `storage.cfg` but has no effect; see
+[Configuration Reference](Configuration.md#tn_ipv6_by_path).
 
 ## Security Limitations
 
@@ -544,7 +565,9 @@ tn_portals [2001:db8::101]:3260,[2001:db8::102]:3260
 
 **Limitation**: API key stored in plaintext in `/etc/pve/storage.cfg`
 
-**Impact**: Anyone with root access to Proxmox can read API key
+**Impact**: Anyone with root access to a Proxmox node can read the API
+key, and so can the `www-data` group that the Proxmox web services run
+as
 
 **Mitigation**:
 - Restrict TrueNAS API user permissions (least privilege)
@@ -554,7 +577,7 @@ tn_portals [2001:db8::101]:3260,[2001:db8::102]:3260
 
 **File Permissions**:
 ```bash
-# /etc/pve/storage.cfg is readable by root only
+# /etc/pve/storage.cfg is readable by root and the www-data group
 ls -la /etc/pve/storage.cfg
 # -rw-r----- 1 root www-data
 ```
@@ -583,8 +606,8 @@ currently drive persistent reservations on behalf of the plugin.
   surviving node takes over.
 - Keep storage-network and corosync-network reliable; most "false
   fence" scenarios come from flaky corosync, not storage.
-- A plugin that drives SCSI PR explicitly is on the roadmap but not
-  shipped as of 2.1.23~beta8.
+- Driving SCSI persistent reservations from the plugin is not
+  implemented.
 
 ### `rename_volume` not implemented
 
@@ -605,11 +628,15 @@ plugin just doesn't expose it yet.
 
 ## Performance Limitations
 
-### Clone Performance
+### Full Clone Performance
 
-**Limitation**: See "No Fast Clone Support" above
+**Limitation**: A full clone (`qm clone --full`) copies every block of
+the source disk through the Proxmox node and back to TrueNAS, so it
+takes as long as the network allows. See
+[Only linked clones are instant](#only-linked-clones-are-instant).
 
-**Impact**: Large VM clones are slow
+**Workaround**: clone from a template. Linked clones are created on
+TrueNAS without copying data.
 
 ### Snapshot Overhead
 
@@ -721,7 +748,7 @@ Parallel Read Performance: ~100-110 MB/s ✅
 
 ## Platform Limitations
 
-### Linux/Proxmox Only
+### Proxmox VE Only
 
 **Limitation**: Plugin is Proxmox VE specific
 
@@ -737,43 +764,14 @@ Parallel Read Performance: ~100-110 MB/s ✅
 **Limitation**: Requires TrueNAS with ZFS
 
 **Not Supported**:
-- TrueNAS CORE (FreeBSD-based) - untested, may work
-- Other iSCSI targets (not designed for them)
+- TrueNAS CORE and any TrueNAS release older than 25.10 (no WebSocket
+  JSON-RPC API)
+- Other iSCSI or NVMe targets (not designed for them)
 - Non-ZFS storage backends
 
 **Explanation**: Plugin assumes ZFS dataset/zvol semantics
 
 ## Operational Limitations
-
-### No Bulk Deletion
-
-**Limitation**: Deleting many VMs sequentially may hit rate limits
-
-**Explanation**: Each VM deletion makes multiple API calls
-
-**Workaround**:
-```bash
-# Delete VMs with delays
-for vm in 100 101 102 103; do
-    qm destroy $vm --purge
-    sleep 5
-done
-
-# Or delete zvols directly on TrueNAS after qm destroy
-# (But loses automatic cleanup benefit)
-```
-
-### Configuration Changes Require Restart
-
-**Limitation**: Changes to `/etc/pve/storage.cfg` require service restart
-
-**Procedure**:
-```bash
-# After editing /etc/pve/storage.cfg
-systemctl restart pvedaemon pveproxy
-```
-
-**Impact**: Brief interruption to API (web UI may disconnect)
 
 ### No Storage Overcommit Protection
 
@@ -797,14 +795,15 @@ zfs set quota=500G tank/proxmox
 
 | Limitation | Recommended Workaround |
 |------------|------------------------|
-| No fast clones | Use smaller templates, faster network, accept limitation |
+| Full clones copy data | Clone from a template (linked clone) |
 | No volume shrink | Create new smaller volume, migrate data, delete old |
-| Images only | Use separate storage for LXC/ISO/backups |
-| No backup integration | Use TrueNAS replication or Proxmox Backup Server |
-| `qm destroy` orphans | Always use GUI deletion or add cleanup to scripts |
-| API rate limits | Enable bulk operations, increase retry limits, pace operations |
-| WebSocket instability | Improve network stability, verify TLS/certs, tune retry settings |
-| Clone performance | Faster network, smaller images, accept limitation |
+| Rollback only to the newest snapshot | Delete newer snapshots first, or clone from the older one |
+| Block content only (`images`, `rootdir`) | Use NFS, a directory or PBS storage for ISO, templates and backups |
+| Snapshot history not in backups | TrueNAS replication for the snapshot chain, PBS for VM restore |
+| "Older storage API" warning | Cosmetic; upgrade the plugin when a matching release is out |
+| TrueNAS login rate limit | Keep `truenas-plugin-broker` running; install from the package |
+| Idle connections closed after 60 s | Upgrade to 2.1.25 or later |
+| TrueNAS HA + NVMe/TCP shows no namespaces | `tn_nvme_manage_ports 0` and one VIP-based port on TrueNAS |
 | Multipath read performance | Upgrade to 10GbE, accept ~100 MB/s, or use parallel workloads |
 | nvmet-tcp large-transfer I/O errors | Cap `max_sectors_kb=1024` via udev rule on PVE nodes until kernel patch ships |
 

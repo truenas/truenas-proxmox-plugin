@@ -144,7 +144,7 @@ The test suite performs comprehensive validation of all major plugin features:
 
 **Performance Metric**: Reports clone operation time
 
-**Note**: Clone uses network transfer as documented in [Known Limitations](Known-Limitations.md#no-fast-clone-support)
+**Note**: Clone uses network transfer as documented in [Known Limitations](Known-Limitations.md#only-linked-clones-are-instant)
 
 ### 6. Volume Resize Test
 **What it does**:
@@ -454,7 +454,7 @@ ssh root@PROXMOX_NODE "perl -e 'use lib \"/usr/share/perl5\"; use PVE::Storage; 
 
 **Cause**: Large disk being copied over network (expected behavior)
 
-**Not a Failure**: Clone uses network transfer as documented in [Known Limitations](Known-Limitations.md#no-fast-clone-support)
+**Not a Failure**: Clone uses network transfer as documented in [Known Limitations](Known-Limitations.md#only-linked-clones-are-instant)
 
 **Expected Times**:
 - 4GB disk over 1GbE: ~40-60s
