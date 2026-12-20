@@ -1,3 +1,34 @@
+truenas-proxmox-plugin (2.1.25~beta15) unstable; urgency=medium
+
+  * broker: stop probing pooled connections before reuse. A 29-node
+    site on 2.1.25~beta14 still saw a login loop against one TrueNAS:
+    when the TrueNAS middleware got busy, requests took longer than
+    the 60 s TrueNAS's nginx allows, nginx dropped the connection, and
+    the broker logged in again, adding to the load. The auth.me
+    liveness probe the broker sent on every connection at least once
+    a minute was about 90% of its steady load on TrueNAS. A dead
+    connection is still caught by the keepalive ping or by the call
+    itself; an expired session (TrueNAS's 30-day limit) answers the
+    real call with ENOTAUTHENTICATED, and the broker logs in again and
+    repeats that call once. Follow-up to #170.
+
+  * broker: after a failed login, each broker worker stops logging in
+    to that TrueNAS for 5 s, doubling up to 60 s, and fails calls
+    straight away instead of adding logins to an overloaded TrueNAS.
+    A successful login clears it.
+
+  * install.sh: the health check now says why an API call failed. It
+    used to report every failure as "Authentication failed (check API
+    key)", including a storage with no API key and a stopped broker.
+    A storage definition without tn_api_key is now reported as an
+    error naming the storage. Part of #172.
+
+  * Tests: t/scram/08-reuse-and-login-backoff.t is new;
+    t/rate-limit/15-idle-keepalive.t now counts re-logins, so it holds
+    for any broker version.
+
+ -- Bill O'Hanlon <bill.ohanlon@truenas.com>  Sun, 20 Dec 2026 13:48:25 -0500
+
 truenas-proxmox-plugin (2.1.25~beta14) unstable; urgency=medium
 
   * broker: keepalive for pooled WebSockets. TrueNAS closes an API
