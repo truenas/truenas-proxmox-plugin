@@ -46,21 +46,16 @@ my $LOG_FILE       = '/var/log/truenas-plugin-broker.log';
 my $IDLE_REAP_SECS = 600;   # close WS conns idle longer than this
 my $WS_PATH = '/api/current';
 
-# Cache the pool-entry liveness probe (`auth.me`) result for up to
-# this many seconds. Every plugin call goes through get_or_open_ws();
-# running an auth-required RPC on every call adds a per-call round
-# trip whose per-call cost is small in isolation but compounds under
-# multi-node load, and 'auth.me' in particular returns a large
-# response (full user + role list, several KiB) that TN's middleware
-# serialises around user-record locks -- enough to trip 596 API
-# timeouts in PVE under a busy 3-node test suite. Caching the last
-# successful probe timestamp per pool entry and skipping the probe
-# when it is <LIVENESS_CACHE_SECS old costs essentially nothing on
-# healthy connections and still detects TrueNAS's 30-day silent
-# session expiry (AA_LEVEL1.max_session_age, issue #98) within one
-# cache window. Round-trip cost drops from "every call" to "at most
-# one per LIVENESS_CACHE_SECS per pool entry".
-my $LIVENESS_CACHE_SECS = 60;
+# Login backoff, per TrueNAS identity, per worker. After a login fails, the
+# worker refuses new logins to that TrueNAS for LOGIN_BACKOFF_MIN_S, doubling
+# on each further failure up to LOGIN_BACKOFF_MAX_S, and answers the caller
+# straight away with an error instead. A TrueNAS whose middleware is
+# saturated answers nothing for 60 s, until nginx drops the request; every
+# login attempted in that state adds PAM and utmp work to the very load that
+# caused it. Without the backoff, N nodes x 4 workers kept re-logging in and
+# held the TrueNAS saturated (#170 follow-up). A successful login clears it.
+my $LOGIN_BACKOFF_MIN_S = 5;
+my $LOGIN_BACKOFF_MAX_S = 60;
 
 # TrueNAS closes an API WebSocket that has carried no client traffic for
 # 60 s, and sends no ping of its own first. Without client traffic every
@@ -73,9 +68,7 @@ my $LIVENESS_CACHE_SECS = 60;
 # nothing else to do wakes up to check.
 #
 # A ping is not "use": it leaves last_used alone, so reap_idle() still
-# closes a connection nobody has called through for IDLE_REAP_SECS, and it
-# leaves last_liveness_ok alone, so the authenticated auth.me probe still
-# runs on the next real call.
+# closes a connection nobody has called through for IDLE_REAP_SECS.
 my $KEEPALIVE_IDLE_SECS = 20;
 my $KEEPALIVE_TICK_SECS = 10;
 
@@ -721,10 +714,10 @@ sub ws_rpc {
     return undef;
 }
 
-# Every pool timestamp (last_used, last_liveness_ok, last_ping) and every
+# Every pool timestamp (last_used, last_ping) and every
 # interval in the worker loop is measured on the monotonic clock. With the
 # wall clock, a backward step (NTP correction, VM resume, an operator's
-# `date -s`) left stamps in the future: "now - last_liveness_ok" went
+# `date -s`) left stamps in the future: "now - last_used" went
 # negative, so the liveness probe was skipped and keepalive pings were
 # withheld until the wall clock caught up -- up to the size of the step --
 # and a worker holding a dead connection failed every call for that long.
@@ -732,7 +725,7 @@ sub mono_now { return clock_gettime(CLOCK_MONOTONIC); }
 
 # ---------------- per-(host,key) connection pool ----------------
 my %POOL;       # scfg_key -> { conn => $ws_conn, last_used => $epoch,
-                #               last_liveness_ok => $epoch, last_ping => $epoch }
+                #               last_ping => $epoch }
 
 sub scfg_key {
     my ($scfg) = @_;
@@ -750,6 +743,16 @@ sub scfg_key {
 # `error` key (e.g. ENOTAUTHENTICATED on a 30-day-expired session) fails.
 # Factored out so t/scram/05-liveness-probe.t can exercise the classifier
 # directly without reaching into the pool's lexical state (issue #161).
+sub _is_enotauthenticated {
+    my ($reply) = @_;
+    return 0 unless ref($reply) eq 'HASH' && exists $reply->{error};
+    my $e = $reply->{error};
+    return 1 if ref($e) eq 'HASH' && ref($e->{data}) eq 'HASH'
+        && ($e->{data}{errname} // '') eq 'ENOTAUTHENTICATED';
+    my $repr = ref($e) ? encode_json($e) : ($e // '');
+    return $repr =~ /ENOTAUTHENTICATED/ ? 1 : 0;
+}
+
 sub _liveness_probe_passed {
     my ($probe) = @_;
     return 0 unless ref($probe) eq 'HASH';
@@ -757,74 +760,61 @@ sub _liveness_probe_passed {
     return 1;
 }
 
+my %LOGIN_BACKOFF;   # scfg_key -> { until => mono, delay => seconds }
+
+sub _login_backoff_left {
+    my ($sk, $now) = @_;
+    my $b = $LOGIN_BACKOFF{$sk} or return 0;
+    my $left = $b->{until} - $now;
+    return $left > 0 ? $left : 0;
+}
+
+sub _login_failed {
+    my ($sk, $now) = @_;
+    my $prev = $LOGIN_BACKOFF{$sk} ? $LOGIN_BACKOFF{$sk}{delay} : 0;
+    my $delay = $prev ? $prev * 2 : $LOGIN_BACKOFF_MIN_S;
+    $delay = $LOGIN_BACKOFF_MAX_S if $delay > $LOGIN_BACKOFF_MAX_S;
+    $LOGIN_BACKOFF{$sk} = { until => $now + $delay, delay => $delay };
+    return $delay;
+}
+
+# Return the pooled connection for this TrueNAS identity, opening (and
+# authenticating) one if there is none.
+#
+# There is no liveness probe on reuse. Earlier releases sent auth.me on a
+# pooled connection before using it, at most once a minute, to catch
+# TrueNAS's silent 30-day session expiry (#98, #161). With the keepalive in
+# place connections live indefinitely, so that probe became a steady load of
+# one heavy authenticated call per connection per minute, independent of any
+# real work -- and on a saturated TrueNAS it was the call that hit nginx's
+# 60 s proxy_read_timeout and turned into a fresh login (#170 follow-up).
+# The two things it detected are handled where they surface instead:
+#   - a dead connection fails the keepalive ping or the call itself, and the
+#     entry is dropped (keepalive_pool, handle_request);
+#   - an expired session answers the real call with ENOTAUTHENTICATED;
+#     handle_request logs in again and repeats that call once, which is safe
+#     because TrueNAS did not execute an unauthenticated call.
 sub get_or_open_ws {
     my ($scfg) = @_;
     my $sk = scfg_key($scfg);
+    my $now = mono_now();
     my $entry = $POOL{$sk};
     if ($entry && $entry->{conn} && $entry->{conn}->{sock}) {
-        # Liveness check: call an AUTHENTICATED method to detect
-        # TrueNAS's silent 30-day session expiry (AA_LEVEL1.max_session_age;
-        # 'core.ping' is no_auth_required and can't). 'auth.me' fits the
-        # semantic but its response is large and TN serialises around
-        # user-record locks; running it on every call caused 596 PVE-API
-        # timeouts under multi-node load. Cache the last successful probe
-        # per pool entry and skip the probe if it's still fresh -- a
-        # 30-day expiry is still detected within LIVENESS_CACHE_SECS of
-        # the next call, and the round-trip cost drops to near-zero on
-        # healthy connections. See issue #98 for the full write-up.
-        my $now = mono_now();
-        my $last_ok = $entry->{last_liveness_ok} // 0;
-        if ($now - $last_ok < $LIVENESS_CACHE_SECS) {
-            $entry->{last_used} = $now;
-            return $entry->{conn};
-        }
-        # ws_rpc returns the full decoded JSON-RPC envelope (hashref) on a
-        # matched reply, or undef on transport failure / timeout / no
-        # matching id. An error envelope (`{"error":{...}}`) is still a
-        # matched reply and still a truthy hashref, so the earlier
-        # `if ($ok)` check passed through ENOTAUTHENTICATED replies and
-        # pinned the pool entry to a dead session until process exit
-        # (see #161 -- ~16,000 ENOTAUTHENTICATED errors over 6h on a
-        # 30-day-expired session with no reopen). Treat only a reply
-        # without an `error` field as success.
-        my $probe = eval {
-            ws_rpc($entry->{conn}, {
-                jsonrpc => "2.0", id => 999999, method => "auth.me", params => [],
-            });
-        };
-        my $probe_err = $@;
-        if (_liveness_probe_passed($probe)) {
-            $entry->{last_used} = $now;
-            $entry->{last_liveness_ok} = $now;
-            return $entry->{conn};
-        }
-        # Dead, unauthenticated, or transport failure. Log so the journal
-        # distinguishes "quiet because healthy" from "quiet because the
-        # probe keeps evicting", then drop and reopen (which re-auths).
-        my $why;
-        if ($probe_err) {
-            $why = "transport error: $probe_err";
-        } elsif (!defined $probe) {
-            $why = "no reply from upstream";
-        } elsif (ref($probe) eq 'HASH' && exists $probe->{error}) {
-            my $e = $probe->{error};
-            my $errname = (ref($e) eq 'HASH' && ref($e->{data}) eq 'HASH')
-                ? ($e->{data}{errname} // '') : '';
-            $why = "upstream error" . ($errname ? " ($errname)" : '');
-        } else {
-            $why = "unexpected reply shape";
-        }
-        linfo("liveness probe failed for $sk -- reopening ($why)");
-        eval { $entry->{conn}->{sock}->close(); };
-        delete $POOL{$sk};
+        $entry->{last_used} = $now;
+        return $entry->{conn};
     }
-    my $conn = ws_open($scfg);
-    my $now = mono_now();
-    # ws_open() ran auth.login_with_api_key against TN successfully to
-    # get here, so the session is definitionally authenticated as of
-    # `now`. Stamp last_liveness_ok so the first N calls (within
-    # LIVENESS_CACHE_SECS) skip the auth.me probe entirely.
-    $POOL{$sk} = { conn => $conn, last_used => $now, last_liveness_ok => $now };
+    if (my $left = _login_backoff_left($sk, $now)) {
+        die sprintf("login to %s backing off for %.0fs after a failed login\n",
+            $scfg->{api_host} // '?', $left);
+    }
+    my $conn = eval { ws_open($scfg) };
+    if (my $err = $@) {
+        my $delay = _login_failed($sk, $now);
+        linfo("login failed for $sk -- no new login from this worker for ${delay}s");
+        die $err;
+    }
+    delete $LOGIN_BACKOFF{$sk};
+    $POOL{$sk} = { conn => $conn, last_used => $now };
     linfo("opened WS for $sk (pool size " . scalar(keys %POOL) . ")");
     return $conn;
 }
@@ -988,11 +978,24 @@ sub handle_request {
     my $result_obj;
     eval {
         my $conn = get_or_open_ws($scfg);
-        my $rpc = {
+        $result_obj = ws_rpc($conn, {
             jsonrpc => "2.0", id => $conn->{next_id}++,
             method => $method, params => $params,
-        };
-        $result_obj = ws_rpc($conn, $rpc);
+        });
+        # Expired session (TrueNAS's silent 30-day limit, #98/#161): the
+        # call was refused, not executed, so log in again and repeat it
+        # once. A second ENOTAUTHENTICATED is returned to the caller.
+        if (_is_enotauthenticated($result_obj)) {
+            linfo("session expired for $sk -- logging in again and repeating $method once");
+            if (my $e = delete $POOL{$sk}) {
+                eval { $e->{conn}->{sock}->close(); };
+            }
+            $conn = get_or_open_ws($scfg);
+            $result_obj = ws_rpc($conn, {
+                jsonrpc => "2.0", id => $conn->{next_id}++,
+                method => $method, params => $params,
+            });
+        }
     };
     if (my $err = $@) {
         # Drop the cached conn — likely dead — and surface the failure in
@@ -1043,12 +1046,8 @@ sub handle_request {
         } else {
             lwarn("upstream error (sk=$sk method=$method): $err_repr");
         }
-        # ENOTAUTHENTICATED on a real request means the session expired
-        # (TN's 30-day silent expiry, #137/#161). The liveness probe above
-        # catches it before most requests, but a request can land in the
-        # tiny window between probe and expiry. Evict the pool entry so
-        # the NEXT request gets a fresh auth.login_ex / login_with_api_key.
-        # We don't retry here -- the caller sees one error and retries.
+        # Still ENOTAUTHENTICATED after the one repeat above: evict, so the
+        # next request starts from a fresh login.
         if ($err_repr =~ /ENOTAUTHENTICATED/) {
             linfo("evicting pool entry on ENOTAUTHENTICATED (sk=$sk method=$method)");
             if (my $e = delete $POOL{$sk}) {
