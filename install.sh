@@ -5945,17 +5945,20 @@ run_health_check() {
     if [[ -n "$api_host" ]] && [[ -n "$api_key_early" ]]; then
         printf "%-30s " "API authentication:"
         start_spinner
-        local auth_result
-        if tn_api_call "$api_host" "$api_key_early" "auth.me" '[]' >/dev/null 2>&1; then
+        local auth_result auth_err
+        # Keep stderr (the error text) and discard stdout (the auth.me result).
+        if auth_err=$(tn_api_call "$api_host" "$api_key_early" "auth.me" '[]' 2>&1 >/dev/null); then
             auth_result="${COLOR_GREEN}✓${COLOR_RESET} Authenticated"
             ((checks_passed++))
         else
-            auth_result="${COLOR_RED}✗${COLOR_RESET} Authentication failed (check API key)"
+            auth_result="${COLOR_RED}✗${COLOR_RESET} $(describe_api_error "$auth_err")"
             ((errors++))
         fi
         stop_spinner
         echo -e "\r\033[K$(printf "%-30s " "API authentication:")${auth_result}"
         ((checks_total++))
+    elif [[ -n "$api_host" ]]; then
+        check_result "API authentication" "CRITICAL" "No tn_api_key for $storage_name in /etc/pve/storage.cfg"
     else
         check_result "API authentication" "SKIP" "Cannot check (missing API config)"
     fi
@@ -8062,6 +8065,33 @@ tn_api_call() {
 
     echo "$result"
     return 0
+}
+
+# Turn the error text from a failed tn_api_call into a one-line health-check
+# message. The raw text is a Perl die string from the plugin or the broker;
+# keep its reason and drop the source location. Without this the health
+# check reported every failure as "Authentication failed (check API key)",
+# including a missing key, a stopped broker and a refused connection (#172).
+describe_api_error() {
+    local err
+    err=$(printf '%s\n' "$1" | sed -n '/[^[:space:]]/{p;q}' \
+        | sed -E 's/ at \/[^ ]+ line [0-9]+.*$//; s/^ERROR: //; s/^JSON-RPC error: //; s/^broker: //; s/^\[TrueNAS\] //')
+    case "$err" in
+        *"scfg missing api_host/api_key"*)
+            echo "No API key reached the broker (check tn_api_key in /etc/pve/storage.cfg)" ;;
+        *"broker socket missing"*)
+            echo "truenas-plugin-broker is not running (systemctl status truenas-plugin-broker)" ;;
+        *"Rate Limit Exceeded"*)
+            echo "TrueNAS refused the login: rate limit exceeded (wait a minute and run the check again)" ;;
+        *ENOTAUTHENTICATED*|*"login error"*|*"login rejected"*|*"auth failed"*|*"authentication failed"*|*"Invalid API key"*)
+            echo "Authentication failed (check API key): ${err:0:140}" ;;
+        *"connect to"*"failed"*|*"handshake"*)
+            echo "Could not connect to the TrueNAS API: ${err:0:140}" ;;
+        "")
+            echo "API call failed with no error text (see $LOG_FILE)" ;;
+        *)
+            echo "API call failed: ${err:0:140}" ;;
+    esac
 }
 
 # Write operation wrapper (uses ephemeral connection)
