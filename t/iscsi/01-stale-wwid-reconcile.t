@@ -31,6 +31,7 @@ plan skip_all => "stale-wwid reconcile helpers not loaded"
         && $PKG->can('_read_stale_wwid_hint')
         && $PKG->can('_enum_local_iscsi_wwids_for_target')
         && $PKG->can('_teardown_stale_wwid')
+        && $PKG->can('_multipath_map_dms')
         && $PKG->can('_reconcile_stale_wwids')
         && $PKG->can('_floor_reconcile_wwids');
 
@@ -63,11 +64,37 @@ my @LOG;
 
 # Captured run_command calls (kpartx / multipath / udevadm).
 my @RUN;
-*{"PVE::Tools::run_command"} = sub {
+my $KERNEL_DELETES = 0;   # simulate the kernel removing a deleted sd at udevadm settle
+my $FLUSH_FAILS    = 0;   # 1: multipath -f fails, map stays; 2: fails, map already gone
+sub fake_run {
     my ($cmd, %opts) = @_;
     push @RUN, [@$cmd];
+    if ($cmd->[0] eq 'multipath' && ($cmd->[1] // '') eq '-f') {
+        # Like the real command: no map for the WWID -> "device not found", exit 1.
+        if (!-e "$SYSBLK/dm-0") {
+            $opts{errfunc}->("device not found") if $opts{errfunc};
+            die "command 'multipath -f $cmd->[2]' failed: exit code 1\n";
+        }
+        if ($FLUSH_FAILS) {
+            remove_map() if $FLUSH_FAILS == 2;
+            $opts{errfunc}->("$cmd->[2]: map in use") if $opts{errfunc};
+            die "command 'multipath -f $cmd->[2]' failed: exit code 1\n";
+        }
+        remove_map();
+    }
+    if ($cmd->[0] eq 'udevadm' && $KERNEL_DELETES) {
+        for my $dir (glob "$SYSBLK/sd*") {
+            my $del = "$dir/device/delete";
+            next unless -f $del;
+            open(my $r, '<', $del) or next;
+            my $v = do { local $/; <$r> } // '';
+            close $r;
+            File::Path::remove_tree($dir) if $v eq '1';
+        }
+    }
     return 0;
-};
+}
+*{"PVE::Tools::run_command"} = \&fake_run;
 
 # ---- 1. WWID parsing ----
 
@@ -133,6 +160,42 @@ sub build_session {
     }
 }
 
+# A multipath map for $wwid: dm-0 with the multipath UUID, holding both paths.
+sub make_map {
+    make_path("$SYSBLK/dm-0/dm");
+    open(my $u, '>', "$SYSBLK/dm-0/dm/uuid") or die "uuid: $!";
+    print $u "mpath-$wwid\n";
+    close $u;
+    for my $sd (qw(sdm sdao)) {
+        make_path("$SYSBLK/$sd/holders/dm-0");
+    }
+}
+sub remove_map {
+    File::Path::remove_tree("$SYSBLK/dm-0");
+    File::Path::remove_tree($_) for glob "$SYSBLK/sd*/holders/dm-0";
+}
+# (Re)create a path device in /sys/block reporting $w, with an empty holders
+# directory and an empty delete file.
+sub reset_sd {
+    my ($sd, $w) = @_;
+    $w //= $wwid;
+    make_path("$SYSBLK/$sd/device", "$SYSBLK/$sd/holders");
+    File::Path::remove_tree($_) for glob "$SYSBLK/$sd/holders/*";
+    open(my $f, '>', "$SYSBLK/$sd/device/wwid") or die;
+    (my $naa = $w) =~ s/^3//;
+    print $f "naa.$naa\n";
+    close $f;
+    open(my $d, '>', "$SYSBLK/$sd/device/delete") or die;
+    close $d;
+}
+sub delete_written {
+    my ($sd) = @_;
+    open(my $r, '<', "$SYSBLK/$sd/device/delete") or return 0;
+    my $v = do { local $/; <$r> } // '';
+    close $r;
+    return $v eq '1';
+}
+
 my $target_iqn = 'iqn.2005-10.org.freenas.ctl:prox';
 build_session('session1', $target_iqn, ['sdm', 'sdao']);
 
@@ -149,45 +212,76 @@ close $uw;
 my $enum2 = _call('_enum_local_iscsi_wwids_for_target', { tn_target_iqn => $target_iqn });
 ok(!grep({ $_ eq 'sdz' } map { @$_ } values %$enum2), "other-target sd never appears");
 
-# ---- 4. teardown: happy path ----
+# ---- 4. teardown: map present, flush succeeds ----
 
-@RUN = ();
-my $torn = _call('_teardown_stale_wwid', {}, $wwid, ['sdm','sdao']);
-is($torn, 1, "teardown returned 1");
-my @multipath_calls = grep { $_->[0] eq 'multipath' } @RUN;
-is(scalar @multipath_calls, 1, "exactly one multipath -f call");
-is($multipath_calls[0][2], $wwid, "multipath -f target is the WWID");
-my @kpartx_calls = grep { $_->[0] eq 'kpartx' } @RUN;
-is(scalar @kpartx_calls, 1, "kpartx -d called once");
-# delete files should contain "1"
-for my $sd (qw(sdm sdao)) {
-    open(my $r, '<', "$SYSBLK/$sd/device/delete") or die;
-    my $v = do { local $/; <$r> };
-    close $r;
-    is($v, '1', "$sd delete written");
-}
+reset_sd($_) for qw(sdm sdao);
+make_map();
+($KERNEL_DELETES, $FLUSH_FAILS, @RUN, @LOG) = (1, 0);
+is(_call('_teardown_stale_wwid', {}, $wwid, ['sdm','sdao']), 1, "map present: teardown returns 1");
+my @mp = grep { $_->[0] eq 'multipath' } @RUN;
+is(scalar @mp, 1, "map present: one multipath -f call");
+is($mp[0][2], $wwid, "map present: multipath -f target is the WWID");
+is(scalar(grep { $_->[0] eq 'kpartx' } @RUN), 1, "map present: kpartx -d called once");
+ok(!-e "$SYSBLK/$_", "map present: $_ removed") for qw(sdm sdao);
 
-# ---- 5. teardown: multipath -f fails (busy) ----
+# ---- 4b. teardown: map already gone (#173) ----
 
-@RUN = ();
-my $fail_run = sub { die "multipath: map in use\n" if $_[0]->[0] eq 'multipath'; };
-*{"PVE::Tools::run_command"} = sub { my ($c,%o)=@_; push @RUN, [@$c]; $fail_run->([@$c]); 0; };
-# Re-create delete files so we can observe non-writes.
-for my $sd (qw(sdm sdao)) {
-    open(my $r, '>', "$SYSBLK/$sd/device/delete") or die;
-    print $r "0";
-    close $r;
-}
-my $torn_busy = _call('_teardown_stale_wwid', {}, $wwid, ['sdm','sdao']);
-is($torn_busy, 0, "teardown returns 0 on multipath -f failure");
-for my $sd (qw(sdm sdao)) {
-    open(my $r, '<', "$SYSBLK/$sd/device/delete") or die;
-    my $v = do { local $/; <$r> };
-    close $r;
-    is($v, '0', "$sd delete NOT written when map busy");
-}
-# Restore working run_command.
-*{"PVE::Tools::run_command"} = sub { my ($c,%o)=@_; push @RUN, [@$c]; 0; };
+reset_sd($_) for qw(sdm sdao);
+($KERNEL_DELETES, $FLUSH_FAILS, @RUN, @LOG) = (1, 0);
+is(_call('_teardown_stale_wwid', {}, $wwid, ['sdm','sdao']), 1, "no map: teardown returns 1 (#173)");
+ok(!grep({ $_->[0] eq 'multipath' || $_->[0] eq 'kpartx' } @RUN), "no map: no multipath -f / kpartx");
+ok(!-e "$SYSBLK/$_", "no map: $_ removed") for qw(sdm sdao);
+
+# ---- 5. teardown: map present and cannot be flushed ----
+
+reset_sd($_) for qw(sdm sdao);
+make_map();
+($KERNEL_DELETES, $FLUSH_FAILS, @RUN, @LOG) = (1, 1);
+is(_call('_teardown_stale_wwid', {}, $wwid, ['sdm','sdao']), 0, "busy map: teardown returns 0");
+ok(!delete_written($_), "busy map: $_ delete NOT written") for qw(sdm sdao);
+ok(grep({ $_->{m} =~ /still present.*map in use/ } @LOG), "busy map: warning carries multipath's error text");
+remove_map();
+
+# ---- 5b. teardown: flush fails because the map vanished meanwhile ----
+
+reset_sd($_) for qw(sdm sdao);
+make_map();
+($KERNEL_DELETES, $FLUSH_FAILS, @RUN, @LOG) = (1, 2);
+is(_call('_teardown_stale_wwid', {}, $wwid, ['sdm','sdao']), 1, "map vanished during flush: teardown completes");
+ok(!-e "$SYSBLK/$_", "map vanished during flush: $_ removed") for qw(sdm sdao);
+
+# ---- 5c. teardown: a path now reports a different WWID ----
+
+my $other = '36589cfc0000000000000000000000001';
+reset_sd('sdm');
+reset_sd('sdao', $other);
+($KERNEL_DELETES, $FLUSH_FAILS, @RUN, @LOG) = (1, 0);
+is(_call('_teardown_stale_wwid', {}, $wwid, ['sdm','sdao']), 0, "changed WWID: teardown returns 0");
+ok(!-e "$SYSBLK/sdm", "changed WWID: matching path sdm removed");
+ok(-e "$SYSBLK/sdao" && !delete_written('sdao'), "changed WWID: sdao left alone");
+
+# ---- 5d. teardown: a path is held by something else ----
+
+reset_sd($_) for qw(sdm sdao);
+make_path("$SYSBLK/sdao/holders/md0");
+($KERNEL_DELETES, $FLUSH_FAILS, @RUN, @LOG) = (1, 0);
+is(_call('_teardown_stale_wwid', {}, $wwid, ['sdm','sdao']), 0, "held path: teardown returns 0");
+ok(!-e "$SYSBLK/sdm", "held path: unheld sdm removed");
+ok(-e "$SYSBLK/sdao" && !delete_written('sdao'), "held path: sdao left alone");
+ok(grep({ $_->{m} =~ /sdao .* held by md0/ } @LOG), "held path: warning names the holder");
+
+# ---- 5e. teardown: the kernel does not remove a deleted path ----
+
+reset_sd($_) for qw(sdm sdao);
+($KERNEL_DELETES, $FLUSH_FAILS, @RUN, @LOG) = (0, 0);
+is(_call('_teardown_stale_wwid', {}, $wwid, ['sdm','sdao']), 0, "paths not gone afterwards: teardown returns 0");
+ok(delete_written($_), "paths not gone afterwards: $_ delete was written") for qw(sdm sdao);
+ok(grep({ $_->{m} =~ /still has local paths: sdm,sdao/ } @LOG), "paths not gone afterwards: warning lists them");
+
+# Later sections watch for the multipath -f call, so give them a map and
+# leave path devices in place.
+reset_sd($_) for qw(sdm sdao);
+($KERNEL_DELETES, $FLUSH_FAILS) = (0, 0);
 
 # ---- 6. hint-driven reconcile end-to-end ----
 
@@ -213,6 +307,7 @@ open(my $h, '>', $hint_path) or die;
 print $h encode_json({ wwid => $wwid, by => 'some-other-node', removed_at => time() });
 close $h;
 
+make_map();
 @RUN = ();
 _call('_reconcile_stale_wwids', $storeid, $scfg);
 ok(grep({ $_->[0] eq 'multipath' && $_->[2] eq $wwid } @RUN),
@@ -272,6 +367,7 @@ ok(-f $orphan_stamp, "orphan stamp created");
 # 2nd pass with the stamp backdated past grace: tears down.
 utime(time() - 9999, time() - 9999, $orphan_stamp);
 unlink "$RUNDIR/reconcile-$storeid";   # reset rate-limit stamp
+make_map();
 @RUN = ();
 _call('_floor_reconcile_wwids', $storeid, $floor_scfg);
 ok(grep({ $_->[0] eq 'multipath' && $_->[2] eq $wwid } @RUN),

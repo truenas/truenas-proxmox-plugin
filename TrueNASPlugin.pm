@@ -4834,49 +4834,123 @@ sub _enum_local_iscsi_wwids_for_target {
 #   - multipath -f <wwid> (removes the dm map)
 #   - echo 1 > /sys/block/<sd>/device/delete for each path
 # Returns 1 if the map is gone after the call, 0 if a step failed.
+# dm devices under $SYS_BLOCK_ROOT whose device-mapper UUID marks them as
+# the multipath map for this WWID ("mpath-<wwid>"). Partition maps created
+# by kpartx carry "partN-mpath-<wwid>" and are not counted. Matching on the
+# UUID works whatever the map is named (user_friendly_names or not).
+sub _multipath_map_dms {
+    my ($wwid) = @_;
+    my @dms;
+    opendir(my $dh, $SYS_BLOCK_ROOT) or return ();
+    for my $dm (grep { /^dm-\d+$/ } readdir($dh)) {
+        my $uuid_file = "$SYS_BLOCK_ROOT/$dm/dm/uuid";
+        open(my $fh, '<', $uuid_file) or next;
+        chomp(my $uuid = <$fh> // '');
+        close($fh);
+        push @dms, $dm if $uuid eq "mpath-$wwid";
+    }
+    closedir($dh);
+    return @dms;
+}
+
+# The WWID a local SCSI disk reports now, in multipath's "3<naa>" form, or
+# undef if it cannot be read.
+sub _sd_current_wwid {
+    my ($sd) = @_;
+    open(my $fh, '<', "$SYS_BLOCK_ROOT/$sd/device/wwid") or return undef;
+    chomp(my $raw = <$fh> // '');
+    close($fh);
+    return ($raw =~ /^naa\.([0-9a-fA-F]{16,})/i) ? _sane_wwid('3' . lc($1)) : undef;
+}
+
+# Names of whatever holds a block device open at the kernel level (dm maps,
+# md arrays). Empty when nothing does.
+sub _sd_holders {
+    my ($sd) = @_;
+    opendir(my $dh, "$SYS_BLOCK_ROOT/$sd/holders") or return ();
+    my @h = grep { !/^\.\.?$/ } readdir($dh);
+    closedir($dh);
+    return @h;
+}
+
+# Remove the local devices left behind for a LUN that no longer exists on
+# TrueNAS: the multipath map, if there is one, then each SCSI path.
+#
+#   - Map present: flush it (kpartx -d, then multipath -f). If the flush
+#     fails and the map is still there, something has it open: leave the
+#     SCSI paths alone and try again on a later sweep.
+#   - Map absent: there is nothing to flush. Earlier releases ran
+#     multipath -f anyway, read its "device not found" as "busy" and never
+#     removed the paths, so the same orphan came back every sweep (#173).
+#
+# Each SCSI path is deleted only if, just before the write, it still reports
+# this WWID and nothing holds it. Returns 1 when every listed path is gone
+# afterwards, 0 otherwise (the caller keeps the orphan for the next sweep).
 sub _teardown_stale_wwid {
     my ($scfg, $wwid, $sd_list) = @_;
     my $w = _sane_wwid($wwid) // return 0;
     $sd_list //= [];
 
+    my @maps = _multipath_map_dms($w);
     _log($scfg, 1, 'info', "[TrueNAS] reconcile: tearing down stale WWID $w (sd="
-        . join(',', @$sd_list) . ')');
+        . join(',', @$sd_list) . '; multipath map ' . (@maps ? join(',', @maps) : 'absent') . ')');
 
-    # Clear partition holders. Both the aliased and the WWID-named node
-    # might be in play depending on multipath.conf user_friendly_names.
-    for my $cand ("/dev/mapper/$w") {
-        eval { PVE::Tools::run_command(['kpartx','-d',$cand], outfunc=>sub{}, errfunc=>sub{}) };
+    if (@maps) {
+        # Clear partition maps first, then the multipath map itself.
+        eval { PVE::Tools::run_command(['kpartx','-d',"/dev/mapper/$w"], outfunc=>sub{}, errfunc=>sub{}) };
+        my @err;
+        eval {
+            PVE::Tools::run_command(['multipath','-f',$w],
+                outfunc => sub {},
+                errfunc => sub { push @err, $_[0]; });
+        };
+        if (my $run_err = $@) {
+            if (_multipath_map_dms($w)) {
+                my $why = join(' ', grep { length } map { s/\s+$//r } @err) || ($run_err =~ s/\s+$//r);
+                _log($scfg, 1, 'warning', "[TrueNAS] reconcile: multipath -f $w failed and the map is "
+                    . "still present (in use?): $why; leaving sd paths alone");
+                return 0;
+            }
+            # The map went away between the check and the flush.
+            _log($scfg, 2, 'debug', "[TrueNAS] reconcile: multipath map for $w gone during flush; continuing");
+        }
     }
 
-    # Remove the dm map. If it's still in use (a running VM holds it),
-    # multipath -f exits non-zero and leaves the map; we log + return 0
-    # without touching the sd devices below.
-    my $flush_rc = 1;
-    eval {
-        PVE::Tools::run_command(['multipath','-f',$w],
-            outfunc => sub {},
-            errfunc => sub { _log($scfg, 2, 'debug', "[TrueNAS] multipath -f $w: $_[0]"); });
-    };
-    if ($@) {
-        _log($scfg, 1, 'warning', "[TrueNAS] reconcile: multipath -f $w failed (busy?); leaving sd paths alone");
-        return 0;
-    }
-
-    # Drop the backing sd* paths. Each path's TUR will otherwise keep
-    # spamming until the device is actually gone from the kernel.
+    my @deleted;
     for my $sd (@$sd_list) {
         next unless $sd =~ /^(sd[a-z]+)$/;
         my $safe_sd = $1;
+        next unless -e "$SYS_BLOCK_ROOT/$safe_sd";
+        my $now_wwid = _sd_current_wwid($safe_sd);
+        if (!defined($now_wwid) || $now_wwid ne $w) {
+            _log($scfg, 1, 'warning', "[TrueNAS] reconcile: $safe_sd now reports WWID "
+                . ($now_wwid // 'unreadable') . ", not $w; leaving it alone");
+            next;
+        }
+        if (my @h = _sd_holders($safe_sd)) {
+            _log($scfg, 1, 'warning', "[TrueNAS] reconcile: $safe_sd (WWID $w) is held by "
+                . join(',', @h) . "; leaving it alone");
+            next;
+        }
         my $del = "$SYS_BLOCK_ROOT/$safe_sd/device/delete";
         next unless -e $del && -w $del;
         if (open my $fh, '>', $del) {
             print $fh "1";
             close $fh;
-            _log($scfg, 2, 'debug', "[TrueNAS] reconcile: deleted $SYS_BLOCK_ROOT/$safe_sd (wwid $w)");
+            push @deleted, $safe_sd;
         }
     }
 
     eval { PVE::Tools::run_command(['udevadm','settle'], outfunc=>sub{}) };
+
+    my @left = grep { /^sd[a-z]+$/ && -e "$SYS_BLOCK_ROOT/$_" } @$sd_list;
+    if (@left) {
+        _log($scfg, 1, 'warning', "[TrueNAS] reconcile: stale WWID $w still has local paths: "
+            . join(',', @left) . "; will retry on a later sweep");
+        return 0;
+    }
+    _log($scfg, 1, 'info', "[TrueNAS] reconcile: removed stale WWID $w"
+        . (@deleted ? ' (sd=' . join(',', @deleted) . ')' : ''));
     return 1;
 }
 
