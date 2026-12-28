@@ -218,8 +218,10 @@ reset_sd($_) for qw(sdm sdao);
 make_map();
 ($KERNEL_DELETES, $FLUSH_FAILS, @RUN, @LOG) = (1, 0);
 is(_call('_teardown_stale_wwid', {}, $wwid, ['sdm','sdao']), 1, "map present: teardown returns 1");
-my @mp = grep { $_->[0] eq 'multipath' } @RUN;
+my @mp = grep { $_->[0] eq 'multipath' && $_->[1] eq '-f' } @RUN;
 is(scalar @mp, 1, "map present: one multipath -f call");
+ok(grep({ $_->[0] eq 'multipath' && $_->[1] eq '-w' && $_->[2] eq $wwid } @RUN),
+   "map present: WWID removed from the wwids file after teardown");
 is($mp[0][2], $wwid, "map present: multipath -f target is the WWID");
 is(scalar(grep { $_->[0] eq 'kpartx' } @RUN), 1, "map present: kpartx -d called once");
 ok(!-e "$SYSBLK/$_", "map present: $_ removed") for qw(sdm sdao);
@@ -229,7 +231,7 @@ ok(!-e "$SYSBLK/$_", "map present: $_ removed") for qw(sdm sdao);
 reset_sd($_) for qw(sdm sdao);
 ($KERNEL_DELETES, $FLUSH_FAILS, @RUN, @LOG) = (1, 0);
 is(_call('_teardown_stale_wwid', {}, $wwid, ['sdm','sdao']), 1, "no map: teardown returns 1 (#173)");
-ok(!grep({ $_->[0] eq 'multipath' || $_->[0] eq 'kpartx' } @RUN), "no map: no multipath -f / kpartx");
+ok(!grep({ ($_->[0] eq 'multipath' && $_->[1] eq '-f') || $_->[0] eq 'kpartx' } @RUN), "no map: no multipath -f / kpartx");
 ok(!-e "$SYSBLK/$_", "no map: $_ removed") for qw(sdm sdao);
 
 # ---- 5. teardown: map present and cannot be flushed ----

@@ -2876,7 +2876,7 @@ sub volume_resize {
     my $mode = $scfg->{tn_transport_mode} // 'iscsi';
     if ($mode eq 'iscsi') {
         _try_run(['iscsiadm','-m','session','-R'], "iscsi session rescan failed");
-        if ($scfg->{tn_use_multipath}) {
+        if (_use_multipath($scfg)) {
             _try_run(['multipath','-r'], "multipath map reload failed");
         }
     } elsif ($mode eq 'nvme-tcp') {
@@ -3187,7 +3187,7 @@ sub volume_snapshot_rollback {
             PVE::Tools::run_command(['iscsiadm','-m','session','-R'], outfunc=>sub{});
         }
     };
-    if ($scfg->{tn_use_multipath}) {
+    if (_use_multipath($scfg)) {
         eval { PVE::Tools::run_command(['multipath','-r'], outfunc=>sub{}) };
     }
     eval { PVE::Tools::run_command(['udevadm','settle'], outfunc=>sub{}) };
@@ -4949,6 +4949,7 @@ sub _teardown_stale_wwid {
             . join(',', @left) . "; will retry on a later sweep");
         return 0;
     }
+    eval { PVE::Tools::run_command(['multipath','-w',$w], outfunc=>sub{}, errfunc=>sub{}) };
     _log($scfg, 1, 'info', "[TrueNAS] reconcile: removed stale WWID $w"
         . (@deleted ? ' (sd=' . join(',', @deleted) . ')' : ''));
     return 1;
@@ -4962,7 +4963,7 @@ sub _reconcile_stale_wwids {
     my ($storeid, $scfg) = @_;
     return if !($scfg->{tn_reconcile} // 1);
     return if ($scfg->{tn_transport_mode} // 'iscsi') ne 'iscsi';
-    return if !($scfg->{tn_use_multipath} // 1);
+    return if !(_use_multipath($scfg));
 
     my $dir = _stale_wwid_hint_dir($storeid);
     return unless -d $dir;
@@ -5013,7 +5014,7 @@ sub _floor_reconcile_wwids {
     my ($storeid, $scfg) = @_;
     return if !($scfg->{tn_reconcile} // 1);
     return if ($scfg->{tn_transport_mode} // 'iscsi') ne 'iscsi';
-    return if !($scfg->{tn_use_multipath} // 1);
+    return if !(_use_multipath($scfg));
 
     # Rate limit.
     my $safe = $storeid;
@@ -5278,7 +5279,7 @@ sub _cleanup_orphan_vzdump_clone {
                     }
                 }
                 # Flush multipath map for this clone's WWID, best-effort.
-                if ($scfg->{tn_use_multipath} && $extent->{naa} && $extent->{naa} =~ /^0x/i) {
+                if (_use_multipath($scfg) && $extent->{naa} && $extent->{naa} =~ /^0x/i) {
                     (my $wwid = lc($extent->{naa})) =~ s/^0x/3/;
                     eval { run_command(['multipath','-f',$wwid], outfunc=>sub{}, errfunc=>sub{}) };
                 }
@@ -5451,6 +5452,60 @@ sub _bypath_portal($p) {
     return "$host:" . ($port // 3260);
 }
 
+# Whether iSCSI multipath is in use for this storage. The option is declared
+# with default 1 and the Add Storage dialog shows it ticked, but PVE does not
+# write defaults into storage.cfg, so a storage created there has no
+# tn_use_multipath line at all. Most of the code used to read the raw value
+# and treat that as off, so QEMU was handed a single SCSI path while the
+# dialog said multipath was on (#175). Read it only through here.
+sub _use_multipath($scfg) {
+    return ($scfg->{tn_use_multipath} // 1) ? 1 : 0;
+}
+
+# Portals found unreachable recently, per process: portal => mono time of
+# the failed probe. pvestatd activates the storage every cycle; without this
+# each cycle would wait out the probe timeout again for a portal that is down.
+my %_iscsi_portal_down;
+my %_iscsi_portal_down_logged;
+use constant ISCSI_PORTAL_BACKOFF_S  => 60;
+use constant ISCSI_PORTAL_DOWN_LOG_S => 300;
+
+# Probe every configured portal; return the reachable ones in order. A portal
+# that failed within the last ISCSI_PORTAL_BACKOFF_S is not probed again yet.
+# Dies only when none is reachable, with every portal's reason.
+sub _iscsi_reachable_portals($scfg, @portals) {
+    my $now = time();
+    my (@up, @down);
+    for my $p (@portals) {
+        my $since = $_iscsi_portal_down{$p};
+        if (defined($since) && _age_s($since, $now) < ISCSI_PORTAL_BACKOFF_S) {
+            push @down, "$p (unreachable " . int($now - $since) . "s ago)";
+            next;
+        }
+        if (eval { _probe_portal($p) }) {
+            delete $_iscsi_portal_down{$p};
+            push @up, $p;
+        } else {
+            my $why = $@ // 'unreachable';
+            $why =~ s/\s+$//;
+            $_iscsi_portal_down{$p} = $now;
+            push @down, $why;
+        }
+    }
+    die join("; ", @down) . "\n" if !@up;
+    if (@down) {
+        my $key = join(',', sort @portals);
+        my $last = $_iscsi_portal_down_logged{$key};
+        my $level = (!defined($last) || _age_s($last, $now) >= ISCSI_PORTAL_DOWN_LOG_S) ? 0 : 2;
+        $_iscsi_portal_down_logged{$key} = $now if $level == 0;
+        _log($scfg, $level, $level == 0 ? 'warning' : 'debug',
+            "[TrueNAS] iscsi login: continuing with " . scalar(@up) . " of " . scalar(@portals)
+            . " portal(s); multipath redundancy is reduced until these are reachable: "
+            . join('; ', @down));
+    }
+    return @up;
+}
+
 sub _probe_portal($portal) {
     my ($h, $port) = _parse_portal($portal);
     return 1 if !defined $h || !defined $port; # nothing to probe
@@ -5603,14 +5658,16 @@ sub _iscsi_login_all($scfg) {
     my $primary = _normalize_portal($scfg->{tn_discovery_portal});
     my @extra   = $scfg->{tn_portals} ? map { _normalize_portal($_) } split(/\s*,\s*/, $scfg->{tn_portals}) : ();
 
-    # Preflight reachability
-    _probe_portal($primary);
-    _probe_portal($_) for @extra;
+    # Preflight reachability. An unreachable portal used to abort the whole
+    # login, so a multipath storage could not activate a volume while either
+    # path was down, although a running guest rides through the same outage
+    # (#174). Continue with the portals that answer; die only if none does.
+    my %up = map { $_ => 1 } _iscsi_reachable_portals($scfg, grep { length } ($primary, @extra));
 
     # Discovery (don't die on non-zero)
-    _iscsi_discover($scfg, $primary, 'primary');
+    _iscsi_discover($scfg, $primary, 'primary') if $up{$primary};
     for my $p (@extra) {
-        _iscsi_discover($scfg, $p, $p);
+        _iscsi_discover($scfg, $p, $p) if $up{$p};
     }
 
     my $iqn = $scfg->{tn_target_iqn};
@@ -5648,12 +5705,24 @@ sub _iscsi_login_all($scfg) {
     }
     my @skipped;
 
+    # Node records that belong to a portal found unreachable above: same keys
+    # as %configured (portal as written, plus its resolved IPv4 for a hostname).
+    my %down_key;
+    for my $cp (grep { length && !$up{$_} } ($primary, @extra)) {
+        $down_key{_portal_key($cp)} = 1;
+        my ($host, $port) = _parse_portal($cp);
+        next if !defined $host || _portal_is_ipv6($host);
+        my $ip = _host_ipv4($host);
+        $down_key{_portal_key(_format_portal($ip, $port))} = 1 if $ip && $ip ne $host;
+    }
+
     # Login to the configured portals for this IQN; ensure node.startup=automatic
     for my $n (@nodes) {
         # the list form is "192.0.2.1:3260,1 iqn..." - strip the ,tpgt suffix
         next unless $n =~ /^(\S+?)(?:,\d+)?\s+\Q$iqn\E$/;
         my $portal = _normalize_portal($1);
         if (!$configured{_portal_key($portal)}) { push @skipped, $portal; next; }
+        next if $down_key{_portal_key($portal)};
         _try_run(['iscsiadm','-m','node','-T',$iqn,'-p',$portal,'-o','update','-n','node.startup','-v','automatic'],
                  "iscsiadm update failed (node.startup)");
         if ($scfg->{tn_chap_user} && $scfg->{tn_chap_password}) {
@@ -5675,11 +5744,18 @@ sub _iscsi_login_all($scfg) {
         "[TrueNAS] iscsi login: skipped " . scalar(@skipped) . " discovered portal(s) not in " .
         "tn_discovery_portal/tn_portals (add them to tn_portals to use them): " . join(', ', @skipped)) if @skipped;
 
+    # The node-record loop above has just logged in; refresh the session list
+    # so the loop below does not try those portals a second time. A repeated
+    # --login fails with "Could not log into all portals" and put a spurious
+    # login error into every activation's task log.
+    @session_lines = eval { _run_lines(['iscsiadm', '-m', 'session']) };
+
     # attempt direct login for any configured portal not already in -m node.
     # $primary must get the same guaranteed fallback as @extra, otherwise it
     # silently ends up with no session if sendtargets discovery from it alone
     # doesn't produce a matching node record (issue #91).
     for my $p ($primary, @extra) {
+        next unless $up{$p};
         # Skip login if this portal is already connected
         next if _portal_connected($scfg, $p, \@session_lines);
         _try_run(['iscsiadm','-m','node','-T',$iqn,'-p',$p,'--login'],
@@ -5700,8 +5776,9 @@ sub _iscsi_login_all($scfg) {
         # CHAP-aware retry: the plain `-m discovery` this used to run RESETS
         # the discoverydb record, wiping the auth just configured - the
         # fallback must go through the same helper as the main path.
-        _iscsi_discover($scfg, $primary, 'retry');
-        for my $p (@extra, $primary) {
+        my ($disc) = grep { $up{$_} } ($primary, @extra);
+        _iscsi_discover($scfg, $disc, 'retry') if defined $disc;
+        for my $p (grep { $up{$_} } (@extra, $primary)) {
             _try_run(['iscsiadm','-m','node','-T',$iqn,'-p',$p,'--login'], "iSCSI login retry ($p)");
         }
     }
@@ -5722,6 +5799,82 @@ sub _find_by_path_for_lun($scfg, $lun) {
         }
     }
     return undef;
+}
+
+# Make sure the multipath map for the LUN behind $by (a by-path symlink)
+# exists, and return it as /dev/mapper/<name>.
+#
+# Earlier releases returned the plain SCSI device whenever no map existed,
+# without a word: QEMU then ran on one path with no failover (#175). A map
+# often did not exist because nothing had registered the LUN with multipath:
+# with find_multipaths "strict" (and "yes" for a LUN seen on one path so far)
+# multipathd only builds maps for WWIDs listed in /etc/multipath/wwids. This
+# registers the WWID, asks for the map, and waits a bounded time for it. If
+# no map appears, activation fails: running a guest without the redundancy
+# the storage is configured for is what the operator asked not to happen.
+# tn_use_multipath 0 is the setting for single-path use. Called only for a
+# storage with more than one portal (_iscsi_requires_map).
+use constant MULTIPATH_MAP_WAIT_S => 15;
+
+# Number of distinct iSCSI portals configured for the storage
+# (tn_discovery_portal plus tn_portals).
+sub _iscsi_portal_count($scfg) {
+    my %seen;
+    for my $p (grep { defined && length }
+               ($scfg->{tn_discovery_portal}, split(/\s*,\s*/, $scfg->{tn_portals} // ''))) {
+        $seen{_portal_key(_normalize_portal($p))} = 1;
+    }
+    return scalar keys %seen;
+}
+
+# Whether activation must hand QEMU a multipath map. Only for a storage with
+# more than one portal: there a lone SCSI path means a configured second path
+# would not be used. With a single portal (including a TrueNAS HA pair behind
+# one virtual IP) there is no second path, so the volume keeps using a map if
+# one exists and the SCSI device otherwise, as before.
+sub _iscsi_requires_map($scfg) {
+    return _use_multipath($scfg) && !$scfg->{tn_use_by_path} && _iscsi_portal_count($scfg) > 1;
+}
+
+# Whether the multipath command is installed. The package depends on
+# multipath-tools, so this only fails on a hand-made install.
+sub _have_multipath_cmd {
+    for my $dir (split(/:/, $ENV{PATH} // ''), '/usr/sbin', '/sbin') {
+        return 1 if length($dir) && -x "$dir/multipath";
+    }
+    return 0;
+}
+
+sub _ensure_multipath_map($scfg, $by) {
+    die "iSCSI multipath is enabled for this storage and it has more than one portal, but the "
+      . "multipath command is not installed on this node (package multipath-tools). Install it, "
+      . "or set tn_use_multipath 0 on the storage to use single-path iSCSI.\n"
+        if !_have_multipath_cmd();
+    my $real = abs_path($by);
+    die "multipath: cannot resolve $by\n" unless $real && $real =~ m{^/dev/(sd[a-z]+)$};
+    my $leaf = $1;
+    if (my $dm = _dm_map_for_leaf($leaf)) { return $dm; }
+
+    my $w = _sd_current_wwid($leaf)
+        // die "multipath: cannot read the WWID of $leaf for $by\n";
+    _log($scfg, 1, 'info', "[TrueNAS] multipath: no map yet for WWID $w ($leaf); registering it");
+    _try_run(['multipath','-a',$w], "multipath -a $w");
+    _try_run(['multipath',$w], "multipath $w");
+
+    my $deadline = time() + MULTIPATH_MAP_WAIT_S;
+    while (time() < $deadline) {
+        eval { run_command(['udevadm','settle'], outfunc => sub {}) };
+        if (my $dm = _dm_map_for_leaf($leaf)) {
+            _log($scfg, 1, 'info', "[TrueNAS] multipath: map ready for WWID $w at $dm");
+            return $dm;
+        }
+        usleep(500_000);
+    }
+    die "iSCSI multipath is enabled for this storage and it has more than one portal, but no "
+      . "multipath map formed for WWID $w "
+      . "($leaf) within " . MULTIPATH_MAP_WAIT_S . "s, so the volume is not activated on a single path. "
+      . "Check that multipathd is running and that multipath.conf does not blacklist this device; "
+      . "set tn_use_multipath 0 on the storage to use single-path iSCSI.\n";
 }
 
 sub _dm_map_for_leaf($leaf) {
@@ -5828,7 +5981,7 @@ sub _login_target_all_portals {
     # Refresh kernel & multipath views
     eval { PVE::Tools::run_command(['iscsiadm','-m','session','-R'], outfunc=>sub{}) };
     eval { PVE::Tools::run_command(['udevadm','settle'], outfunc=>sub{}) };
-    if ($scfg->{tn_use_multipath}) {
+    if (_use_multipath($scfg)) {
         eval { PVE::Tools::run_command(['multipath','-r'], outfunc=>sub{}) };
         eval { PVE::Tools::run_command(['udevadm','settle'], outfunc=>sub{}) };
     }
@@ -6042,7 +6195,7 @@ sub _device_for_lun($scfg, $lun, $max_retries_override = undef) {
     }
 
     # Multipath preference
-    if ($scfg->{tn_use_multipath} && !$scfg->{tn_use_by_path}) {
+    if (_use_multipath($scfg) && !$scfg->{tn_use_by_path}) {
         my $real = abs_path($by);
         if ($real && $real =~ m{^/dev/([^/]+)$}) {
             my $leaf = $1; # e.g., sdc
@@ -9584,7 +9737,7 @@ sub _alloc_image_iscsi {
         # Force capacity re-read on existing sdX devices. Required when the
         # new LUN number was recycled from a previously-deleted extent.
         eval { _iscsi_rescan_sd_capacity($deferred_scfg); };
-        if ($deferred_scfg->{tn_use_multipath}) {
+        if (_use_multipath($deferred_scfg)) {
             eval { _try_run(['multipath','-r'], "multipath reload failed"); };
         }
         eval { run_command(['udevadm','settle'], outfunc => sub {}); };
@@ -10213,11 +10366,14 @@ sub _free_image_iscsi {
         # Derived from the extent NAA (0x6589cfc... → multipath WWID
         # 36589cfc...). Safe to skip if the lookup failed — activate_volume
         # on the next alloc re-publishes the correct map.
-        if ($delete_scfg->{tn_use_multipath}
+        if (_use_multipath($delete_scfg)
                 && $extent && $extent->{naa} && $extent->{naa} =~ /^0x/i) {
             (my $flush_wwid = lc($extent->{naa})) =~ s/^0x/3/;
             _log($delete_scfg, 2, 'debug', "[TrueNAS] imgdel: flushing multipath map $flush_wwid");
             eval { PVE::Tools::run_command(['multipath','-f',$flush_wwid], outfunc=>sub{}, errfunc=>sub{}) };
+            # Drop it from /etc/multipath/wwids too, so the file does not
+            # collect an entry for every LUN that ever existed here.
+            eval { PVE::Tools::run_command(['multipath','-w',$flush_wwid], outfunc=>sub{}, errfunc=>sub{}) };
         }
 
         # Delete the extent on TN. force=true bypasses "in use" checks
@@ -10242,7 +10398,7 @@ sub _free_image_iscsi {
         # Cross-node stale-WWID hint (#147). Confirm the extent is
         # really gone before dropping the hint; otherwise peers tear
         # down a live LUN. tn_use_multipath + tn_reconcile gate it.
-        if ($delete_scfg->{tn_use_multipath} && ($delete_scfg->{tn_reconcile} // 1)
+        if (_use_multipath($delete_scfg) && ($delete_scfg->{tn_reconcile} // 1)
                 && $extent && $extent->{naa}) {
             eval {
                 my $still = _tn_extent_query_by_disk($delete_scfg, $delete_zvol_path) // [];
@@ -10921,7 +11077,7 @@ sub status {
     # Hint-driven first (cheap, no API) and then the rate-limited floor
     # (one TN query). Both are wrapped so a bad sweep can never break
     # capacity reporting below.
-    if (($scfg->{tn_transport_mode} // 'iscsi') eq 'iscsi' && ($scfg->{tn_use_multipath} // 1)) {
+    if (($scfg->{tn_transport_mode} // 'iscsi') eq 'iscsi' && (_use_multipath($scfg))) {
         eval { _reconcile_stale_wwids($storeid, $scfg) };
         _log($scfg, 2, 'debug', "[TrueNAS] status: reconcile_stale_wwids failed: $@") if $@;
         eval { _floor_reconcile_wwids($storeid, $scfg) };
@@ -11544,7 +11700,7 @@ sub _expose_snapshot_device {
             # Bring the LUN online locally and resolve to a device node.
             _iscsi_login_all($scfg);
             _try_run(['iscsiadm','-m','session','-R'], "iscsi session rescan");
-            if ($scfg->{tn_use_multipath}) {
+            if (_use_multipath($scfg)) {
                 eval { _try_run(['multipath','-r'], "multipath reload"); };
             }
             eval { run_command(['udevadm','settle'], outfunc => sub {}) };
@@ -11665,7 +11821,7 @@ sub _teardown_snapshot_device {
             }
 
             # Flush multipath map for this clone's WWID (derived from extent NAA).
-            if ($scfg->{tn_use_multipath} && $extent && $extent->{naa} && $extent->{naa} =~ /^0x/i) {
+            if (_use_multipath($scfg) && $extent && $extent->{naa} && $extent->{naa} =~ /^0x/i) {
                 (my $flush_wwid = lc($extent->{naa})) =~ s/^0x/3/;
                 eval { run_command(['multipath','-f',$flush_wwid], outfunc=>sub{}, errfunc=>sub{}) };
             }
@@ -11818,7 +11974,7 @@ sub activate_volume {
         # device. Without this, qemu-img on a recycled LUN sees the old
         # (smaller) capacity and refuses to write.
         eval { _iscsi_rescan_sd_capacity($scfg); };
-        if ($scfg->{tn_use_multipath}) {
+        if (_use_multipath($scfg)) {
             run_command(['multipath','-r'], outfunc => sub {});
             eval { run_command(['udevadm','settle'], outfunc => sub {}) };
             usleep(UDEV_SETTLE_TIMEOUT_US);
@@ -11833,6 +11989,13 @@ sub activate_volume {
             # alpha19: by-path may exist but its backing sd may be a stale
             # zero-size device from a prior LUN mapping. Verify + heal.
             _iscsi_ensure_lun_ready($scfg, $lun, $dev);
+            # With multipath on and more than one portal, QEMU must get the
+            # map, never a lone path (#175).
+            if (_iscsi_requires_map($scfg)) {
+                my $by = _find_by_path_for_lun($scfg, $lun)
+                    // die "multipath: by-path entry for LUN $lun disappeared\n";
+                $dev = _ensure_multipath_map($scfg, $by);
+            }
             _log($scfg, 2, 'debug', "[TrueNAS] activate_volume: device ready at $dev");
         };
         if ($@) {
@@ -12358,7 +12521,7 @@ sub _clone_image_iscsi {
         # extent — iscsiadm -R won't refresh capacity on its own and
         # qemu-img convert will read the stale (smaller) size.
         eval { _iscsi_rescan_sd_capacity($deferred_scfg); };
-        if ($deferred_scfg->{tn_use_multipath}) {
+        if (_use_multipath($deferred_scfg)) {
             eval { _try_run(['multipath','-r'], "multipath reload failed"); };
         }
         eval { run_command(['udevadm','settle'], outfunc => sub {}); };
