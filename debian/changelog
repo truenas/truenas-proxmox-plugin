@@ -1,3 +1,34 @@
+truenas-proxmox-plugin (2.1.25~beta16) unstable; urgency=medium
+
+  * iSCSI: stale SCSI paths are removed when the multipath map is
+    already gone. The cross-node cleanup ran multipath -f for every
+    stale LUN and treated any failure as "map busy", so when the map no
+    longer existed ("device not found") the SCSI paths were never
+    removed and the same LUN came back on every sweep. The cleanup now
+    flushes the map only if one exists, and deletes each SCSI path only
+    after checking that it still reports the stale WWID and that
+    nothing holds it. Fixes #173.
+
+  * iSCSI multipath: a volume can be activated while one portal is
+    down. An unreachable portal used to abort the whole iSCSI login;
+    the plugin now logs in to the portals that answer, warns about the
+    others, and fails only if none is reachable. Fixes #174.
+
+  * iSCSI multipath: a storage with more than one portal no longer
+    falls back to a single path. A missing tn_use_multipath line (for
+    example a storage created in the Add Storage dialog) is now read as
+    on, matching its declared default. Activation registers the LUN
+    with multipath, waits for the multipath map, and fails with a clear
+    error if none forms, instead of handing QEMU one path without
+    failover. Set tn_use_multipath 0 to use single-path iSCSI. A storage
+    with a single portal keeps its previous behavior. Fixes #175.
+
+  * iSCSI: a deleted LUN's WWID is removed from /etc/multipath/wwids,
+    and activation no longer logs a spurious "Could not log into all
+    portals" error.
+
+ -- Bill O'Hanlon <bill.ohanlon@truenas.com>  Mon, 28 Dec 2026 12:04:41 -0500
+
 truenas-proxmox-plugin (2.1.25~beta15) unstable; urgency=medium
 
   * broker: stop probing pooled connections before reuse. A 29-node
