@@ -1,3 +1,17 @@
+truenas-proxmox-plugin (2.1.25~beta17) unstable; urgency=medium
+
+  * iSCSI: creating or regenerating a cloud-init drive through the web
+    UI, the API or Terraform failed with "Insecure dependency in exec
+    while running with -T switch". A cloud-init volume's LUN is looked
+    up on TrueNAS, and when the device was not attached on the node yet
+    the plugin built its by-path device string from that LUN as
+    received, which Perl's taint mode in pvedaemon refuses to pass to
+    the command writing the cloud-init ISO. The LUN is now accepted
+    only as a plain number before it is used. The CLI was not affected.
+    Fixes #176.
+
+ -- Bill O'Hanlon <bill.ohanlon@truenas.com>  Mon, 28 Dec 2026 15:24:50 -0500
+
 truenas-proxmox-plugin (2.1.25~beta16) unstable; urgency=medium
 
   * iSCSI: stale SCSI paths are removed when the multipath map is
