@@ -4308,7 +4308,13 @@ sub _current_lun_for_zname($scfg, $zname) {
     my $target_id = _resolve_target_id($scfg);
     my $tx_matches = _tn_targetextent_query_by_target_extent($scfg, $target_id, $extent->{id}) // [];
     my $tx = $tx_matches->[0];
-    return defined($tx) ? $tx->{lunid} : undef;
+    # The LUN comes from the TrueNAS API, so under taint mode (pvedaemon runs
+    # with -T) it is tainted, and a by-path string built from it could not be
+    # passed to a command: creating a cloud-init drive through the API failed
+    # with "Insecure dependency in exec" (#176). Accept a plain number only,
+    # and return the regex capture, which is untainted.
+    return undef unless defined($tx) && defined($tx->{lunid}) && $tx->{lunid} =~ /^(\d+)$/;
+    return $1;
 }
 
 # Resolve the LUN to use for a volume: the embedded one if the volname
@@ -9196,6 +9202,10 @@ sub path {
                 # device (VM start, qm start) go through activate_volume
                 # first, which authoritatively waits for the device.
                 my $resolved_lun = defined $real_lun ? $real_lun : $lun;
+                # This string is handed to commands (qemu-img dd writes the
+                # cloud-init ISO through it), so build it only from a plain
+                # number, untainted by the capture (#176).
+                $resolved_lun = (defined($resolved_lun) && $resolved_lun =~ /^(\d+)$/) ? $1 : undef;
                 if (defined $resolved_lun) {
                     # udev spells the portal without IPv6 brackets and always
                     # with the port; the configured string may have either
